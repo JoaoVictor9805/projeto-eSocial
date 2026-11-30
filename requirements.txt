@@ -1,0 +1,5 @@
+# Automação Híbrida e Controle de Navegador / SO
+playwright>=1.40.0
+pyautogui>=0.9.54
+pywinauto>=0.6.8
+pillow>=10.0.0
