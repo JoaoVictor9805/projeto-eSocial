@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
+from PIL import Image
 import pyautogui
 
 pyautogui.FAILSAFE = False
@@ -45,7 +46,7 @@ DELAY_SLOW_MO_MS = 500
 
 # Palavras-chave no título da janela do Chrome que indicam que o navegador já
 # redirecionou para dentro do portal (ex.: cookie/sessão ativa)
-PALAVRAS_TITULO_PORTAL_LOGADO = ("esocial",)
+PALAVRAS_TITULO_PORTAL_LOGADO = ("esocial.gov.br/portal/Home",)
 
 logger = logging.getLogger("RoboESocial")
 
@@ -301,26 +302,51 @@ def clicar_robusto(pos_x: int, pos_y: int):
     time.sleep(0.2)
 
 
+def _carregar_imagem_pil(caminho_imagem: Path) -> Image.Image:
+    """
+    Carrega uma imagem via Pillow em memória.
+    Evita falha do cv2.imread no Windows quando o caminho contém acentos (ex.: 'Estágio').
+    """
+    with Image.open(caminho_imagem) as img:
+        return img.copy()
+
+
 def localizar_imagem(caminho_imagem: Path, confidence: float = 0.8):
     """Localiza o centro da imagem na tela com tolerância a ClearType (grayscale)."""
     if not caminho_imagem.exists():
+        logger.warning(f"[IMAGEM] Asset não encontrado em: {caminho_imagem}")
         return None
 
     try:
-        pos = pyautogui.locateCenterOnScreen(str(caminho_imagem), confidence=confidence, grayscale=True)
-        if pos:
-            return pos
-    except Exception:
-        pass
+        imagem_pil = _carregar_imagem_pil(caminho_imagem)
+    except Exception as e:
+        logger.warning(f"[IMAGEM] Erro ao abrir asset '{caminho_imagem.name}': {e}")
+        return None
 
-    try:
-        pos = pyautogui.locateCenterOnScreen(
-            str(caminho_imagem), confidence=max(0.65, confidence - 0.1), grayscale=True
-        )
-        if pos:
-            return pos
-    except Exception:
-        pass
+    for conf in (confidence, max(0.65, confidence - 0.1)):
+        try:
+            pos = pyautogui.locateCenterOnScreen(imagem_pil, confidence=conf, grayscale=True)
+            if pos:
+                return pos
+        except pyautogui.ImageNotFoundException:
+            continue
+        except NotImplementedError:
+            logger.error(
+                "[IMAGEM] OpenCV (opencv-python) não está instalado; não é possível usar 'confidence'. "
+                "Tentando correspondência exata sem 'confidence'."
+            )
+            try:
+                pos = pyautogui.locateCenterOnScreen(imagem_pil, grayscale=True)
+                if pos:
+                    return pos
+            except pyautogui.ImageNotFoundException:
+                return None
+            except Exception as e_fallback:
+                logger.warning(f"[IMAGEM] Falha na busca exata por '{caminho_imagem.name}': {e_fallback}")
+                return None
+            return None
+        except Exception as e:
+            logger.warning(f"[IMAGEM] Erro ao localizar '{caminho_imagem.name}' (confidence={conf:.2f}): {e}")
 
     return None
 
@@ -406,7 +432,10 @@ def detectar_presenca_captcha() -> bool:
 
     try:
         if IMG_CAPTCHA_HAND.exists():
-            pos_hand = pyautogui.locateCenterOnScreen(str(IMG_CAPTCHA_HAND), confidence=0.85)
+            try:
+                pos_hand = pyautogui.locateCenterOnScreen(_carregar_imagem_pil(IMG_CAPTCHA_HAND), confidence=0.85)
+            except pyautogui.ImageNotFoundException:
+                pos_hand = None
             if pos_hand:
                 logger.warning(
                     f"[CAPTCHA] Desafio hCaptcha detectado pelo ícone da mãozinha em ({pos_hand.x}, {pos_hand.y})!"
@@ -414,7 +443,10 @@ def detectar_presenca_captcha() -> bool:
                 return True
 
         if IMG_CAPTCHA_AVANCAR.exists():
-            pos_avancar = pyautogui.locateCenterOnScreen(str(IMG_CAPTCHA_AVANCAR), confidence=0.85)
+            try:
+                pos_avancar = pyautogui.locateCenterOnScreen(_carregar_imagem_pil(IMG_CAPTCHA_AVANCAR), confidence=0.85)
+            except pyautogui.ImageNotFoundException:
+                pos_avancar = None
             if pos_avancar:
                 if teal_count >= 300:
                     logger.warning(
