@@ -1,0 +1,257 @@
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
+
+from src.perfil_esocial import abrir_submenu_download, coletar_erro_visivel
+
+logger = logging.getLogger("RoboESocial")
+
+# Seletores mapeados da tela Download -> Consulta
+SEL_SUBMENU_CONSULTA = 'a[href="/portal/download/Pedido/Consulta"]'
+URL_CONSULTA_REGEX = re.compile(r".*/portal/download/pedido/consulta.*", re.IGNORECASE)
+
+SEL_TIPO_CONSULTA = "#TipoConsulta"
+SEL_BTN_CONSULTAR = 'input[type="submit"][value="Consultar"]'
+SEL_TABELA_SOLICITACOES = "#DataTables_Table_0"
+SEL_PAGINA_ATUAL = "#DataTables_Table_0_paginate a.paginate_button.current"
+SEL_BOTAO_PROXIMA_PAGINA = "#DataTables_Table_0_next"
+
+SITUACAO_DISPONIVEL = "Disponível para Baixar"
+
+# Lê em uma única chamada todas as linhas visíveis da página atual do DataTables.
+_JS_LER_LINHAS_VISIVEIS = """
+() => {
+    const linhas = document.querySelectorAll('#DataTables_Table_0 tbody tr');
+    const resultado = [];
+    for (const tr of linhas) {
+        const style = window.getComputedStyle(tr);
+        if (style.display === 'none' || style.visibility === 'hidden' || tr.offsetParent === null) {
+            continue;
+        }
+        const tds = tr.querySelectorAll('td');
+        if (tds.length < 7) continue;
+
+        const link = tr.querySelector('a.icone-baixar');
+        resultado.push({
+            numero: (tds[0].innerText || '').trim(),
+            solicitante: (tds[1].innerText || '').trim(),
+            tipo: (tds[2].innerText || '').trim(),
+            detalhamento: (tds[3].innerText || '').replace(/\\s+/g, ' ').trim(),
+            situacao: (tds[4].innerText || '').trim(),
+            data_hora: (tds[5].innerText || '').trim(),
+            href_download: link ? (link.getAttribute('href') || '') : ''
+        });
+    }
+    return resultado;
+}
+"""
+
+
+def abrir_pagina_consulta(page: Page, timeout_ms: int = 20000) -> None:
+    """Na Home (ou em qualquer página do portal com o menu superior), abre Download -> Consulta."""
+    logger.info("[NAVEGACAO] Abrindo Download -> Consulta...")
+    abrir_submenu_download(
+        page=page,
+        seletor_submenu=SEL_SUBMENU_CONSULTA,
+        url_glob_esperada=URL_CONSULTA_REGEX,
+        timeout_ms=timeout_ms,
+    )
+
+
+def executar_consulta_todas_solicitacoes(page: Page, timeout_ms: int = 20000) -> bool:
+    """
+    Seleciona 'Todas as Solicitações registradas' (value='1'), clica em 'Consultar'
+    e aguarda a tabela de solicitações (ou aviso de ausência de registros) carregar.
+
+    Retorna True se a tabela ficou visível; False se não houver registros retornados.
+    """
+    select_tipo = page.locator(SEL_TIPO_CONSULTA)
+    select_tipo.wait_for(state="visible", timeout=timeout_ms)
+    select_tipo.select_option(value="1")
+
+    btn_consultar = page.locator(SEL_BTN_CONSULTAR)
+    btn_consultar.wait_for(state="visible", timeout=timeout_ms)
+    btn_consultar.click()
+
+    try:
+        page.wait_for_function(
+            """
+            () => {
+                const tbl = document.querySelector('#DataTables_Table_0');
+                if (tbl && tbl.offsetParent !== null) return true;
+                const alertas = document.querySelectorAll('.alert-info, .alert-warning, .alert-danger, .validation-summary-errors');
+                return Array.from(alertas).some(el => el.offsetParent !== null && el.innerText.trim().length > 0);
+            }
+            """,
+            timeout=timeout_ms,
+        )
+    except PlaywrightTimeoutError:
+        pass
+
+    page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+
+    erro = coletar_erro_visivel(page, (".alert-danger", ".validation-summary-errors"))
+    if erro:
+        raise RuntimeError(f"Erro ao consultar solicitações: {erro}")
+
+    tabela = page.locator(SEL_TABELA_SOLICITACOES)
+    if tabela.count() > 0 and tabela.is_visible():
+        return True
+
+    logger.info("[CONSULTA] Nenhuma tabela de solicitações exibida após consultar.")
+    return False
+
+
+def _obter_numero_pagina_atual(page: Page) -> str:
+    """Lê o número da página ativa na barra de paginação do DataTables."""
+    loc = page.locator(SEL_PAGINA_ATUAL).first
+    if loc.count() > 0 and loc.is_visible():
+        return loc.inner_text().strip()
+    return "1"
+
+
+def _avancar_proxima_pagina(page: Page, timeout_ms: int = 15000) -> bool:
+    """Clica em 'Próxima' na paginação do DataTables se o botão estiver habilitado."""
+    btn_next = page.locator(SEL_BOTAO_PROXIMA_PAGINA)
+    if btn_next.count() == 0 or not btn_next.is_visible():
+        return False
+
+    classes = (btn_next.get_attribute("class") or "").lower().split()
+    if "disabled" in classes:
+        return False
+
+    pagina_anterior = _obter_numero_pagina_atual(page)
+    primeira_celula = page.locator(f"{SEL_TABELA_SOLICITACOES} tbody tr td").first
+    texto_primeira_celula = primeira_celula.inner_text().strip() if primeira_celula.count() > 0 else ""
+
+    btn_next.click()
+
+    # Aguarda a troca efetiva da página ativa ou da primeira linha visível da tabela
+    try:
+        page.wait_for_function(
+            """
+            ([pagAnt, celAnt]) => {
+                const cur = document.querySelector('#DataTables_Table_0_paginate a.paginate_button.current');
+                if (cur && cur.innerText.trim() !== pagAnt) return true;
+                const td = document.querySelector('#DataTables_Table_0 tbody tr td');
+                return Boolean(td && td.innerText.trim() !== celAnt);
+            }
+            """,
+            arg=[pagina_anterior, texto_primeira_celula],
+            timeout=timeout_ms,
+        )
+    except PlaywrightTimeoutError:
+        return False
+
+    return True
+
+
+def _salvar_download_linha(
+    page: Page,
+    link_baixar: Any,
+    numero_solicitacao: str,
+    pasta_destino: Path,
+    timeout_ms: int,
+) -> Path:
+    """Dispara o clique no ícone de download interceptando o arquivo via `expect_download()`."""
+    pasta_destino.mkdir(parents=True, exist_ok=True)
+    with page.expect_download(timeout=timeout_ms) as download_info:
+        link_baixar.click()
+
+    download = download_info.value
+    nome_sugerido = download.suggested_filename or f"pedido_{numero_solicitacao}.zip"
+    if numero_solicitacao and numero_solicitacao not in nome_sugerido:
+        nome_arquivo = f"{numero_solicitacao}_{nome_sugerido}"
+    else:
+        nome_arquivo = nome_sugerido
+
+    caminho_final = pasta_destino / nome_arquivo
+    download.save_as(str(caminho_final))
+    return caminho_final
+
+
+def baixar_solicitacoes_disponiveis(
+    page: Page,
+    pasta_destino: Path | str = "downloads",
+    baixar: bool = True,
+    limite_downloads: int | None = None,
+    timeout_ms: int = 60000,
+) -> dict[str, Any]:
+    """
+    Percorre todas as páginas da tabela de solicitações e baixa (ou apenas lista, se
+    `baixar=False`) todas as linhas cuja Situação seja 'Disponível para Baixar'.
+    """
+    destino = Path(pasta_destino)
+    pedidos_vistos: set[str] = set()
+    encontrados: list[dict[str, str]] = []
+    arquivos_baixados: list[str] = []
+    paginas_percorridas = 0
+    limite_atingido = False
+
+    while True:
+        paginas_percorridas += 1
+        pagina_atual = _obter_numero_pagina_atual(page)
+        linhas_visiveis = page.evaluate(_JS_LER_LINHAS_VISIVEIS)
+        logger.info(f"[DOWNLOAD] Página {pagina_atual}: {len(linhas_visiveis)} linhas visíveis.")
+
+        for item in linhas_visiveis:
+            numero = item["numero"]
+            if not numero or numero in pedidos_vistos:
+                continue
+            pedidos_vistos.add(numero)
+
+            if SITUACAO_DISPONIVEL.lower() not in item["situacao"].lower():
+                continue
+
+            href_download = item["href_download"]
+            if not href_download:
+                logger.warning(
+                    f"[DOWNLOAD] Pedido {numero} está '{item['situacao']}', mas sem link de download."
+                )
+                continue
+
+            encontrados.append({
+                "numero": numero,
+                "detalhamento": item["detalhamento"],
+                "situacao": item["situacao"],
+                "data_hora": item["data_hora"],
+            })
+
+            if baixar:
+                link_baixar = page.locator(f'a.icone-baixar[href="{href_download}"]').first
+                link_baixar.wait_for(state="visible", timeout=5000)
+                caminho = _salvar_download_linha(
+                    page=page,
+                    link_baixar=link_baixar,
+                    numero_solicitacao=numero,
+                    pasta_destino=destino,
+                    timeout_ms=timeout_ms,
+                )
+                arquivos_baixados.append(str(caminho))
+                logger.info(f"[DOWNLOAD] Pedido {numero} salvo em: {caminho}")
+
+                if limite_downloads is not None and len(arquivos_baixados) >= limite_downloads:
+                    limite_atingido = True
+                    break
+            else:
+                logger.info(
+                    f"[DOWNLOAD - SIMULACAO] Disponível: pedido={numero} | "
+                    f"{item['detalhamento']} | {item['data_hora']}"
+                )
+                if limite_downloads is not None and len(encontrados) >= limite_downloads:
+                    limite_atingido = True
+                    break
+
+        if limite_atingido or not _avancar_proxima_pagina(page):
+            break
+
+    return {
+        "paginas_percorridas": paginas_percorridas,
+        "total_disponiveis_encontrados": len(encontrados),
+        "total_baixados": len(arquivos_baixados),
+        "arquivos": arquivos_baixados,
+        "itens_disponiveis": encontrados,
+    }
