@@ -89,7 +89,7 @@ def _conectar_sessao_autenticada(
     if not res_login.sucesso:
         raise RuntimeError(f"Falha no login ({res_login.status}): {res_login.mensagem}")
 
-    playwright_mgr, browser, context, page = conectar_playwright_cdp(slow_mo_ms=250)
+    playwright_mgr, browser, context, page = conectar_playwright_cdp(slow_mo_ms=2000)
     pagina = garantir_pagina_esocial(context, page)
     return playwright_mgr, browser, context, pagina
 
