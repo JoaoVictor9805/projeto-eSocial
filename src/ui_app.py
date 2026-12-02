@@ -1,0 +1,864 @@
+import logging
+import sys
+import threading
+from datetime import datetime
+from pathlib import Path
+from tkinter import filedialog, messagebox
+from typing import Any
+
+import customtkinter as ctk
+
+from src.login_govbr import CERTIFICADO_PADRAO
+from src.orquestrador import executar_consulta_lote_downloads, executar_lote_solicitacoes
+from src.perfil_esocial import normalizar_cnpj
+from src.repositorio_sqlite import RepositorioESocial
+from src.solicitacao_eventos import _separar_hora_minuto, _validar_data_br
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+PASTA_DOWNLOADS_PADRAO = ROOT_DIR / "downloads"
+
+ctk.set_appearance_mode("System")
+ctk.set_default_color_theme("blue")
+
+
+def _validar_config_periodo(
+    data_inicio: str,
+    data_fim: str,
+    hora_inicio: str,
+    hora_fim: str,
+) -> dict[str, Any]:
+    """Valida datas DD/MM/AAAA e horários (obrigatórios apenas quando início == fim)."""
+    dt_ini = _validar_data_br(data_inicio)
+    dt_fim = _validar_data_br(data_fim)
+
+    d1 = datetime.strptime(dt_ini, "%d/%m/%Y")
+    d2 = datetime.strptime(dt_fim, "%d/%m/%Y")
+    if d2 < d1:
+        raise ValueError("A data final não pode ser anterior à data inicial.")
+    if (d2 - d1).days > 31:
+        raise ValueError("O eSocial permite intervalo máximo de 31 dias por solicitação.")
+
+    if dt_ini == dt_fim:
+        h_ini, m_ini = _separar_hora_minuto(hora_inicio or "00:00")
+        h_fim, m_fim = _separar_hora_minuto(hora_fim or "23:50")
+        return {
+            "data_inicio": dt_ini,
+            "data_fim": dt_fim,
+            "hora_inicio": f"{h_ini}:{m_ini}",
+            "hora_fim": f"{h_fim}:{m_fim}",
+        }
+
+    return {
+        "data_inicio": dt_ini,
+        "data_fim": dt_fim,
+        "hora_inicio": None,
+        "hora_fim": None,
+    }
+
+
+def _cor_status(status: str) -> str:
+    """Define a cor de destaque do status no relatório do lote."""
+    s = (status or "").lower()
+    if s == "baixado":
+        return "#2e8b57"
+    if "disponível" in s:
+        return "#1f6aa5"
+    if "erro" in s or "não localizado" in s or "cancelado" in s:
+        return "#c0392b"
+    return "#b7791f"
+
+
+class AppESocial(ctk.CTk):
+    """Janela principal com navegação por abas à esquerda e troca de telas no mesmo container."""
+
+    def __init__(self):
+        super().__init__()
+        self.title("eSocial - Automação de Solicitações e Downloads")
+        self.geometry("1140x680")
+        self.minsize(1040, 580)
+
+        self.repo = RepositorioESocial()
+        self.cancelar_event = threading.Event()
+        self.em_execucao = False
+
+        hoje = datetime.now().strftime("%d/%m/%Y")
+        self.periodo_padrao: dict[str, Any] = {
+            "data_inicio": hoje,
+            "data_fim": hoje,
+            "hora_inicio": "00:00",
+            "hora_fim": "23:50",
+        }
+        self.selecionados: dict[str, dict[str, Any]] = {}
+
+        # Estado temporário da tela de configuração (Aba 1)
+        self._cfg_vars_check: dict[str, ctk.BooleanVar] = {}
+        self._cfg_campos_linha: dict[str, dict[str, ctk.CTkEntry]] = {}
+        self._cfg_rascunho_linhas: dict[str, dict[str, str]] = {}
+        self._cfg_selecionados_temp: set[str] = set()
+
+        self._montar_ui()
+        self._recarregar_lista_empresas()
+        self._recarregar_cards_downloads()
+
+    def _montar_ui(self) -> None:
+        # anchor="nw" posiciona os botões das abas alinhados à esquerda no topo
+        self.tabs = ctk.CTkTabview(self, anchor="nw")
+        self.tabs.pack(fill="both", expand=True, padx=14, pady=12)
+
+        self.tab_solicitacao = self.tabs.add("Solicitação")
+        self.tab_downloads = self.tabs.add("Consulta")
+
+        self._montar_aba_solicitacao()
+        self._montar_aba_downloads()
+
+    # ==================================================================
+    # TROCA DE SUBTELAS NO MESMO CONTAINER (SEM ABRIR JANELAS NOVAS)
+    # ==================================================================
+    def _mostrar_subtela_downloads(self, tela: ctk.CTkFrame) -> None:
+        for frame in (self.view_dl_principal, self.view_dl_relatorio):
+            frame.pack_forget()
+        tela.pack(fill="both", expand=True)
+
+    # ==================================================================
+    # ABA 1: SOLICITAÇÃO (CERTIFICADO + EXECUÇÃO + INTERRUPTOR CONFIG/LOGS)
+    # ==================================================================
+    def _montar_aba_solicitacao(self) -> None:
+        v = self.tab_solicitacao
+
+        # Card 1: Certificado Digital
+        frame_cert = ctk.CTkFrame(v)
+        frame_cert.pack(fill="x", padx=8, pady=(8, 6))
+
+        ctk.CTkLabel(
+            frame_cert, text="Certificado Digital:", font=ctk.CTkFont(size=13, weight="bold")
+        ).pack(anchor="w", padx=12, pady=(8, 4))
+        self.ent_certificado = ctk.CTkEntry(frame_cert)
+        self.ent_certificado.insert(0, CERTIFICADO_PADRAO)
+        self.ent_certificado.pack(fill="x", padx=12, pady=(0, 10))
+
+        # Card 2: Barra de progresso à esquerda + botões Executar e Cancelar à direita
+        frame_exec_card = ctk.CTkFrame(v)
+        frame_exec_card.pack(fill="x", padx=8, pady=6)
+
+        frame_exec = ctk.CTkFrame(frame_exec_card, fg_color="transparent")
+        frame_exec.pack(fill="x", padx=12, pady=10)
+
+        bloco_prog = ctk.CTkFrame(frame_exec, fg_color="transparent")
+        bloco_prog.pack(side="left", fill="x", expand=True, padx=(0, 12))
+
+        self.lbl_status_sol = ctk.CTkLabel(bloco_prog, text="Pronto.", anchor="w")
+        self.lbl_status_sol.pack(fill="x", pady=(0, 4))
+
+        self.prog_sol = ctk.CTkProgressBar(bloco_prog)
+        self.prog_sol.set(0)
+        self.prog_sol.pack(fill="x")
+
+        bloco_btns = ctk.CTkFrame(frame_exec, fg_color="transparent")
+        bloco_btns.pack(side="right", anchor="s")
+
+        self.btn_executar_sol = ctk.CTkButton(
+            bloco_btns,
+            text="▶ Executar Solicitações",
+            height=34,
+            font=ctk.CTkFont(size=13),
+            command=self._iniciar_solicitacoes,
+        )
+        self.btn_executar_sol.pack(side="left", padx=(0, 8))
+
+        self.btn_cancelar_sol = ctk.CTkButton(
+            bloco_btns,
+            text="Cancelar",
+            height=34,
+            width=100,
+            fg_color="#c0392b",
+            state="disabled",
+            command=self._solicitar_cancelamento,
+        )
+        self.btn_cancelar_sol.pack(side="left")
+
+        # Card 3: Interruptor entre Configuração do Lote e Logs
+        frame_sol_inf = ctk.CTkFrame(v)
+        frame_sol_inf.pack(fill="both", expand=True, padx=8, pady=(6, 8))
+
+        barra_visao = ctk.CTkFrame(frame_sol_inf, fg_color="transparent")
+        barra_visao.pack(fill="x", padx=12, pady=(10, 6))
+
+        self.seg_sol_visao = ctk.CTkSegmentedButton(
+            barra_visao,
+            values=["Configuração do Lote", "Logs"],
+            command=self._alternar_visao_solicitacao,
+        )
+        self.seg_sol_visao.set("Configuração do Lote")
+        self.seg_sol_visao.pack(side="left")
+
+        self.frame_sol_config = ctk.CTkFrame(
+            frame_sol_inf, fg_color=("gray81", "gray14"), corner_radius=8
+        )
+        self.txt_log = ctk.CTkTextbox(frame_sol_inf, state="disabled")
+
+        self._construir_sol_config_conteudo(self.frame_sol_config)
+        self._alternar_visao_solicitacao("Configuração do Lote")
+
+    def _alternar_visao_solicitacao(self, escolha: str) -> None:
+        self.frame_sol_config.pack_forget()
+        self.txt_log.pack_forget()
+        if escolha == "Logs":
+            self.txt_log.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        else:
+            self.frame_sol_config.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+    def _construir_sol_config_conteudo(self, v: ctk.CTkFrame) -> None:
+        frame_periodo = ctk.CTkFrame(v)
+        frame_periodo.pack(fill="x", padx=10, pady=(10, 6))
+
+        ctk.CTkLabel(
+            frame_periodo,
+            text="Período Padrão (aplicado a todos os CNPJs marcados sem alteração na linha)",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(anchor="w", padx=12, pady=(8, 4))
+
+        linha_dt = ctk.CTkFrame(frame_periodo, fg_color="transparent")
+        linha_dt.pack(fill="x", padx=12, pady=(0, 8))
+
+        ctk.CTkLabel(linha_dt, text="Início:").pack(side="left")
+        self.ent_cfg_dt_ini = ctk.CTkEntry(linha_dt, width=105)
+        self.ent_cfg_dt_ini.insert(0, self.periodo_padrao.get("data_inicio") or "")
+        self.ent_cfg_dt_ini.pack(side="left", padx=(4, 12))
+
+        ctk.CTkLabel(linha_dt, text="Fim:").pack(side="left")
+        self.ent_cfg_dt_fim = ctk.CTkEntry(linha_dt, width=105)
+        self.ent_cfg_dt_fim.insert(0, self.periodo_padrao.get("data_fim") or "")
+        self.ent_cfg_dt_fim.pack(side="left", padx=(4, 16))
+
+        ctk.CTkLabel(linha_dt, text="Hora (se mesmo dia):").pack(side="left")
+        self.ent_cfg_h_ini = ctk.CTkEntry(linha_dt, width=65)
+        self.ent_cfg_h_ini.insert(0, self.periodo_padrao.get("hora_inicio") or "00:00")
+        self.ent_cfg_h_ini.pack(side="left", padx=(4, 4))
+
+        ctk.CTkLabel(linha_dt, text="às").pack(side="left")
+        self.ent_cfg_h_fim = ctk.CTkEntry(linha_dt, width=65)
+        self.ent_cfg_h_fim.insert(0, self.periodo_padrao.get("hora_fim") or "23:50")
+        self.ent_cfg_h_fim.pack(side="left", padx=(4, 14))
+
+        ctk.CTkButton(
+            linha_dt,
+            text="Aplicar Padrão na Lista",
+            width=165,
+            fg_color="#5a6268",
+            hover_color="#495057",
+            command=self._aplicar_padrao_nas_linhas,
+        ).pack(side="right")
+
+        frame_add = ctk.CTkFrame(v, fg_color="transparent")
+        frame_add.pack(fill="x", padx=10, pady=4)
+
+        ctk.CTkLabel(frame_add, text="Adicionar CNPJ avulso:").pack(side="left")
+        self.ent_novo_cnpj = ctk.CTkEntry(frame_add, width=180, placeholder_text="00.000.000/0000-00")
+        self.ent_novo_cnpj.pack(side="left", padx=8)
+        ctk.CTkButton(frame_add, text="+ Adicionar", width=105, command=self._adicionar_cnpj).pack(side="left")
+
+        ctk.CTkButton(
+            frame_add,
+            text="Atualizar Lista",
+            width=115,
+            height=28,
+            command=self._atualizar_lista_empresas_manual,
+        ).pack(side="right")
+
+        self.var_todos = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            frame_add,
+            text="Selecionar todos",
+            variable=self.var_todos,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=3,
+            border_width=2,
+            fg_color="#6c757d",
+            hover_color="#5a6268",
+            command=self._alternar_todos,
+        ).pack(side="right", padx=(0, 12))
+
+        self.scroll_empresas = ctk.CTkScrollableFrame(v, label_text="Empresas cadastradas (SQLite)")
+        self.scroll_empresas.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+
+    def _preservar_rascunho_empresas(self) -> None:
+        self._cfg_selecionados_temp = {c for c, v in self._cfg_vars_check.items() if v.get()}
+        self._cfg_rascunho_linhas = {
+            c: {k: ent.get().strip() for k, ent in campos.items()}
+            for c, campos in self._cfg_campos_linha.items()
+        }
+
+    def _atualizar_lista_empresas_manual(self) -> None:
+        self._preservar_rascunho_empresas()
+        self._recarregar_lista_empresas()
+
+    def _recarregar_lista_empresas(self) -> None:
+        for widget in self.scroll_empresas.winfo_children():
+            widget.destroy()
+        self._cfg_campos_linha.clear()
+
+        empresas = self.repo.listar_empresas()
+        if not empresas:
+            ctk.CTkLabel(
+                self.scroll_empresas,
+                text="Nenhum CNPJ cadastrado ainda. Adicione um CNPJ acima para começar.",
+                text_color="#888888",
+            ).pack(pady=24)
+            return
+
+        padrao_dt_ini = self.ent_cfg_dt_ini.get().strip() or self.periodo_padrao["data_inicio"]
+        padrao_dt_fim = self.ent_cfg_dt_fim.get().strip() or self.periodo_padrao["data_fim"]
+        padrao_h_ini = self.ent_cfg_h_ini.get().strip() or (self.periodo_padrao.get("hora_inicio") or "00:00")
+        padrao_h_fim = self.ent_cfg_h_fim.get().strip() or (self.periodo_padrao.get("hora_fim") or "23:50")
+
+        for emp in empresas:
+            cnpj_dig = emp["cnpj_digitos"]
+            marcado = cnpj_dig in self._cfg_selecionados_temp or (
+                cnpj_dig in self._cfg_vars_check and self._cfg_vars_check[cnpj_dig].get()
+            )
+            var = ctk.BooleanVar(value=marcado)
+            self._cfg_vars_check[cnpj_dig] = var
+
+            linha = ctk.CTkFrame(self.scroll_empresas)
+            linha.pack(fill="x", padx=4, pady=3)
+
+            nome_exib = (
+                f"{emp['cnpj_formatado']} - {emp['razao_social']}"
+                if emp["razao_social"]
+                else emp["cnpj_formatado"]
+            )
+            ctk.CTkCheckBox(
+                linha,
+                text=nome_exib,
+                variable=var,
+                checkbox_width=16,
+                checkbox_height=16,
+                corner_radius=3,
+                border_width=2,
+                fg_color="#6c757d",
+                hover_color="#5a6268",
+            ).pack(side="left", padx=(8, 6), pady=6, fill="x", expand=True)
+
+            rascunho = self._cfg_rascunho_linhas.get(cnpj_dig, {})
+            bloco_per = ctk.CTkFrame(linha, fg_color="transparent")
+            bloco_per.pack(side="right", padx=(4, 8), pady=4)
+
+            ctk.CTkLabel(bloco_per, text="Início:", font=ctk.CTkFont(size=11)).pack(side="left")
+            ent_di = ctk.CTkEntry(bloco_per, width=92, height=26)
+            ent_di.insert(0, rascunho.get("data_inicio", padrao_dt_ini))
+            ent_di.pack(side="left", padx=(3, 4))
+
+            ent_hi = ctk.CTkEntry(bloco_per, width=54, height=26)
+            ent_hi.insert(0, rascunho.get("hora_inicio", padrao_h_ini))
+            ent_hi.pack(side="left", padx=(0, 8))
+
+            ctk.CTkLabel(bloco_per, text="Fim:", font=ctk.CTkFont(size=11)).pack(side="left")
+            ent_df = ctk.CTkEntry(bloco_per, width=92, height=26)
+            ent_df.insert(0, rascunho.get("data_fim", padrao_dt_fim))
+            ent_df.pack(side="left", padx=(3, 4))
+
+            ent_hf = ctk.CTkEntry(bloco_per, width=54, height=26)
+            ent_hf.insert(0, rascunho.get("hora_fim", padrao_h_fim))
+            ent_hf.pack(side="left", padx=(0, 0))
+
+            self._cfg_campos_linha[cnpj_dig] = {
+                "data_inicio": ent_di,
+                "hora_inicio": ent_hi,
+                "data_fim": ent_df,
+                "hora_fim": ent_hf,
+            }
+
+    def _aplicar_padrao_nas_linhas(self) -> None:
+        try:
+            padrao = _validar_config_periodo(
+                self.ent_cfg_dt_ini.get(),
+                self.ent_cfg_dt_fim.get(),
+                self.ent_cfg_h_ini.get(),
+                self.ent_cfg_h_fim.get(),
+            )
+        except ValueError as exc:
+            messagebox.showerror("Período Padrão inválido", str(exc), parent=self)
+            return
+
+        for campos in self._cfg_campos_linha.values():
+            for chave, valor in (
+                ("data_inicio", padrao["data_inicio"]),
+                ("hora_inicio", padrao.get("hora_inicio") or "00:00"),
+                ("data_fim", padrao["data_fim"]),
+                ("hora_fim", padrao.get("hora_fim") or "23:50"),
+            ):
+                campos[chave].delete(0, "end")
+                campos[chave].insert(0, valor)
+
+    def _adicionar_cnpj(self) -> None:
+        raw = self.ent_novo_cnpj.get().strip()
+        try:
+            digitos, _ = normalizar_cnpj(raw)
+        except ValueError as exc:
+            messagebox.showerror("CNPJ inválido", str(exc), parent=self)
+            return
+
+        # Preserva marcações e edições já feitas nas linhas antes de recarregar
+        self._cfg_selecionados_temp = {c for c, v in self._cfg_vars_check.items() if v.get()}
+        self._cfg_rascunho_linhas = {
+            c: {k: ent.get().strip() for k, ent in campos.items()}
+            for c, campos in self._cfg_campos_linha.items()
+        }
+
+        self.repo.upsert_empresa(digitos)
+        self._cfg_selecionados_temp.add(digitos)
+        self.ent_novo_cnpj.delete(0, "end")
+        self._recarregar_lista_empresas()
+
+    def _alternar_todos(self) -> None:
+        marcar = self.var_todos.get()
+        for var in self._cfg_vars_check.values():
+            var.set(marcar)
+
+    def _coletar_selecionados_validados(self) -> dict[str, dict[str, Any]] | None:
+        try:
+            periodo_padrao = _validar_config_periodo(
+                self.ent_cfg_dt_ini.get(),
+                self.ent_cfg_dt_fim.get(),
+                self.ent_cfg_h_ini.get(),
+                self.ent_cfg_h_fim.get(),
+            )
+        except ValueError as exc:
+            messagebox.showerror("Período Padrão inválido", str(exc), parent=self)
+            return None
+
+        empresas_map = {e["cnpj_digitos"]: e for e in self.repo.listar_empresas()}
+        selecionados: dict[str, dict[str, Any]] = {}
+
+        for cnpj_dig, var in self._cfg_vars_check.items():
+            if not var.get():
+                continue
+            emp = empresas_map.get(cnpj_dig, {"cnpj_formatado": cnpj_dig, "razao_social": ""})
+            campos = self._cfg_campos_linha.get(cnpj_dig)
+            if campos:
+                try:
+                    periodo_linha = _validar_config_periodo(
+                        campos["data_inicio"].get(),
+                        campos["data_fim"].get(),
+                        campos["hora_inicio"].get(),
+                        campos["hora_fim"].get(),
+                    )
+                except ValueError as exc:
+                    messagebox.showerror(
+                        "Período inválido",
+                        f"Empresa {emp['cnpj_formatado']}: {exc}",
+                        parent=self,
+                    )
+                    return None
+            else:
+                periodo_linha = dict(periodo_padrao)
+
+            selecionados[cnpj_dig] = {
+                "cnpj": cnpj_dig,
+                "cnpj_formatado": emp["cnpj_formatado"],
+                "razao_social": emp["razao_social"],
+                "personalizado": periodo_linha != periodo_padrao,
+                "periodo": periodo_linha,
+            }
+
+        if not selecionados:
+            messagebox.showwarning("Seleção vazia", "Marque ao menos um CNPJ para consultar.", parent=self)
+            return None
+
+        self.periodo_padrao = periodo_padrao
+        self.selecionados = selecionados
+        return selecionados
+
+    # ==================================================================
+    # ABA 2: DOWNLOADS (LISTA DE LOTES + RELATÓRIO NA MESMA JANELA)
+    # ==================================================================
+    def _montar_aba_downloads(self) -> None:
+        self.view_dl_principal = ctk.CTkFrame(self.tab_downloads, fg_color="transparent")
+        self.view_dl_relatorio = ctk.CTkFrame(self.tab_downloads, fg_color="transparent")
+
+        self._construir_dl_principal()
+        self._construir_dl_relatorio()
+
+        self._mostrar_subtela_downloads(self.view_dl_principal)
+
+    def _construir_dl_principal(self) -> None:
+        v = self.view_dl_principal
+
+        frame_dest = ctk.CTkFrame(v)
+        frame_dest.pack(fill="x", padx=8, pady=(8, 6))
+
+        ctk.CTkLabel(
+            frame_dest, text="Pasta de destino dos downloads:", font=ctk.CTkFont(size=13, weight="bold")
+        ).pack(anchor="w", padx=12, pady=(8, 4))
+
+        linha_dest = ctk.CTkFrame(frame_dest, fg_color="transparent")
+        linha_dest.pack(fill="x", padx=12, pady=(0, 10))
+
+        self.ent_pasta = ctk.CTkEntry(linha_dest)
+        self.ent_pasta.insert(0, str(PASTA_DOWNLOADS_PADRAO))
+        self.ent_pasta.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        ctk.CTkButton(linha_dest, text="Escolher Pasta", width=130, command=self._escolher_pasta).pack(
+            side="right"
+        )
+
+        # Card de status/progresso à esquerda + botão Atualizar Lista à direita (padrão da aba Solicitação)
+        frame_dl_exec_card = ctk.CTkFrame(v)
+        frame_dl_exec_card.pack(fill="x", padx=8, pady=6)
+
+        frame_dl_exec = ctk.CTkFrame(frame_dl_exec_card, fg_color="transparent")
+        frame_dl_exec.pack(fill="x", padx=12, pady=10)
+
+        bloco_dl_prog = ctk.CTkFrame(frame_dl_exec, fg_color="transparent")
+        bloco_dl_prog.pack(side="left", fill="x", expand=True, padx=(0, 12))
+
+        self.lbl_status_dl = ctk.CTkLabel(bloco_dl_prog, text="Pronto.", anchor="w")
+        self.lbl_status_dl.pack(fill="x", pady=(0, 4))
+
+        self.prog_dl = ctk.CTkProgressBar(bloco_dl_prog)
+        self.prog_dl.set(0)
+        self.prog_dl.pack(fill="x")
+
+        bloco_dl_btns = ctk.CTkFrame(frame_dl_exec, fg_color="transparent")
+        bloco_dl_btns.pack(side="right", anchor="s")
+
+        self.btn_atualizar_dl = ctk.CTkButton(
+            bloco_dl_btns,
+            text="Atualizar Lista",
+            height=34,
+            width=130,
+            command=self._recarregar_cards_downloads,
+        )
+        self.btn_atualizar_dl.pack(side="left", padx=(0, 8))
+
+        self.btn_cancelar_dl = ctk.CTkButton(
+            bloco_dl_btns,
+            text="Cancelar",
+            height=34,
+            width=100,
+            fg_color="#c0392b",
+            state="disabled",
+            command=self._solicitar_cancelamento,
+        )
+        self.btn_cancelar_dl.pack(side="left")
+
+        # Card inferior com interruptor entre Lotes Registrados e Logs
+        frame_lotes_card = ctk.CTkFrame(v)
+        frame_lotes_card.pack(fill="both", expand=True, padx=8, pady=(6, 8))
+
+        barra_visao = ctk.CTkFrame(frame_lotes_card, fg_color="transparent")
+        barra_visao.pack(fill="x", padx=12, pady=(10, 6))
+
+        self.seg_dl_visao = ctk.CTkSegmentedButton(
+            barra_visao,
+            values=["Lotes Registrados", "Logs"],
+            command=self._alternar_visao_downloads,
+        )
+        self.seg_dl_visao.set("Lotes Registrados")
+        self.seg_dl_visao.pack(side="left")
+
+        self.scroll_lotes = ctk.CTkScrollableFrame(frame_lotes_card)
+        self.scroll_lotes.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+        self.txt_log_dl = ctk.CTkTextbox(frame_lotes_card, state="disabled")
+
+    def _alternar_visao_downloads(self, escolha: str) -> None:
+        self.scroll_lotes.pack_forget()
+        self.txt_log_dl.pack_forget()
+        if escolha == "Logs":
+            self.txt_log_dl.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        else:
+            self.scroll_lotes.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+
+    def _construir_dl_relatorio(self) -> None:
+        v = self.view_dl_relatorio
+
+        topo = ctk.CTkFrame(v, fg_color="transparent")
+        topo.pack(fill="x", padx=8, pady=(6, 4))
+        ctk.CTkButton(
+            topo,
+            text="← Voltar aos Lotes",
+            width=140,
+            fg_color="#6c757d",
+            command=lambda: self._mostrar_subtela_downloads(self.view_dl_principal),
+        ).pack(side="left")
+        self.lbl_rel_titulo = ctk.CTkLabel(
+            topo, text="Relatório do Lote", font=ctk.CTkFont(size=15, weight="bold")
+        )
+        self.lbl_rel_titulo.pack(side="left", padx=12)
+
+        cab = ctk.CTkFrame(v)
+        cab.pack(fill="x", padx=8, pady=6)
+        self.lbl_rel_sub = ctk.CTkLabel(cab, text="", anchor="w", justify="left")
+        self.lbl_rel_sub.pack(fill="x", padx=12, pady=8)
+
+        self.scroll_relatorio = ctk.CTkScrollableFrame(v, label_text="Status por Empresa / Solicitação")
+        self.scroll_relatorio.pack(fill="both", expand=True, padx=8, pady=(2, 8))
+
+    def _escolher_pasta(self) -> None:
+        escolhida = filedialog.askdirectory(initialdir=self.ent_pasta.get().strip() or str(ROOT_DIR))
+        if escolhida:
+            self.ent_pasta.delete(0, "end")
+            self.ent_pasta.insert(0, escolhida)
+
+    def _recarregar_cards_downloads(self) -> None:
+        for widget in self.scroll_lotes.winfo_children():
+            widget.destroy()
+
+        lotes = self.repo.listar_lotes_resumo()
+        if not lotes:
+            ctk.CTkLabel(
+                self.scroll_lotes,
+                text="Nenhum lote registrado ainda. Execute uma solicitação na aba 'Solicitação'.",
+                text_color="#888888",
+            ).pack(pady=30)
+            return
+
+        for lote in lotes:
+            card = ctk.CTkFrame(self.scroll_lotes)
+            card.pack(fill="x", padx=4, pady=5)
+
+            esq = ctk.CTkFrame(card, fg_color="transparent")
+            esq.pack(side="left", fill="both", expand=True, padx=12, pady=8)
+
+            titulo = f"Lote #{lote['id']}  |  {lote['criado_em']}  |  {lote['total_itens']} empresa(s)"
+            ctk.CTkLabel(esq, text=titulo, font=ctk.CTkFont(size=13, weight="bold"), anchor="w").pack(
+                fill="x"
+            )
+
+            resumo = (
+                f"Baixados: {lote['total_baixados']}  |  Pendentes/Outros: {lote['total_pendentes']}  |  "
+                f"Erros: {lote['total_erros']}\n"
+                f"Última consulta: {lote['ultima_consulta_em'] or 'Nunca consultado'}"
+            )
+            ctk.CTkLabel(esq, text=resumo, justify="left", anchor="w").pack(fill="x", pady=(2, 0))
+
+            dir_btns = ctk.CTkFrame(card, fg_color="transparent")
+            dir_btns.pack(side="right", padx=12, pady=8)
+
+            estado_btn = "disabled" if self.em_execucao else "normal"
+            ctk.CTkButton(
+                dir_btns,
+                text="Realizar Consulta",
+                width=140,
+                state=estado_btn,
+                command=lambda lid=lote["id"]: self._iniciar_consulta_lote(lid),
+            ).pack(pady=(0, 4))
+            ctk.CTkButton(
+                dir_btns,
+                text="Ver Relatório",
+                width=140,
+                fg_color="#495057",
+                command=lambda l=lote: self._abrir_relatorio_lote(l),
+            ).pack()
+
+    def _abrir_relatorio_lote(self, lote: dict[str, Any]) -> None:
+        self.lbl_rel_titulo.configure(text=f"Relatório do Lote #{lote['id']}")
+        self.lbl_rel_sub.configure(
+            text=(
+                f"Criado em: {lote['criado_em']}   |   "
+                f"Última consulta: {lote['ultima_consulta_em'] or 'Nunca consultado'}\n"
+                f"Certificado: {lote['certificado']}"
+            )
+        )
+
+        for widget in self.scroll_relatorio.winfo_children():
+            widget.destroy()
+
+        itens = self.repo.obter_itens_lote(lote["id"])
+        for it in itens:
+            card = ctk.CTkFrame(self.scroll_relatorio)
+            card.pack(fill="x", padx=4, pady=4)
+
+            topo = ctk.CTkFrame(card, fg_color="transparent")
+            topo.pack(fill="x", padx=10, pady=(6, 2))
+
+            titulo_emp = (
+                f"{it['razao_social']} ({it['cnpj_formatado']})"
+                if it["razao_social"]
+                else it["cnpj_formatado"]
+            )
+            ctk.CTkLabel(topo, text=titulo_emp, font=ctk.CTkFont(size=12, weight="bold")).pack(
+                side="left"
+            )
+            ctk.CTkLabel(
+                topo,
+                text=it["status"],
+                text_color="white",
+                fg_color=_cor_status(it["status"]),
+                corner_radius=6,
+                padx=8,
+                pady=2,
+            ).pack(side="right")
+
+            periodo_txt = f"{it['data_inicio']} a {it['data_fim']}"
+            if it.get("hora_inicio"):
+                periodo_txt += f" ({it['hora_inicio']} - {it['hora_fim']})"
+
+            pedido_txt = it["numero_solicitacao"] or "—"
+            info_txt = f"Período: {periodo_txt}   |   Pedido: {pedido_txt}"
+            if it.get("detalhe_status"):
+                info_txt += f"\nDetalhe: {it['detalhe_status']}"
+            if it.get("arquivo_baixado"):
+                info_txt += f"\nArquivo: {it['arquivo_baixado']}"
+
+            ctk.CTkLabel(card, text=info_txt, justify="left", anchor="w").pack(
+                fill="x", padx=10, pady=(0, 8)
+            )
+
+        self._mostrar_subtela_downloads(self.view_dl_relatorio)
+
+    # ==================================================================
+    # EXECUÇÃO ASSÍNCRONA (THREAD) + LOG THREAD-SAFE
+    # ==================================================================
+    def _logar(self, msg: str) -> None:
+        def _append() -> None:
+            hora = datetime.now().strftime("%H:%M:%S")
+            linha = f"[{hora}] {msg}\n"
+            for caixa in (self.txt_log, self.txt_log_dl):
+                caixa.configure(state="normal")
+                caixa.insert("end", linha)
+                caixa.see("end")
+                caixa.configure(state="disabled")
+
+        self.after(0, _append)
+
+    def _definir_estado_execucao(self, rodando: bool) -> None:
+        self.em_execucao = rodando
+        self.btn_executar_sol.configure(state="disabled" if rodando else "normal")
+        self.btn_cancelar_sol.configure(state="normal" if rodando else "disabled")
+        self.btn_atualizar_dl.configure(state="disabled" if rodando else "normal")
+        self.btn_cancelar_dl.configure(state="normal" if rodando else "disabled")
+        if not rodando:
+            self._cfg_selecionados_temp = {c for c, v in self._cfg_vars_check.items() if v.get()}
+            self._cfg_rascunho_linhas = {
+                c: {k: ent.get().strip() for k, ent in campos.items()}
+                for c, campos in self._cfg_campos_linha.items()
+            }
+            self._recarregar_lista_empresas()
+        self._recarregar_cards_downloads()
+
+    def _solicitar_cancelamento(self) -> None:
+        self.cancelar_event.set()
+        self._logar("Cancelamento solicitado... aguardando etapa atual finalizar.")
+
+    def _iniciar_solicitacoes(self) -> None:
+        if self.em_execucao:
+            return
+
+        certificado = self.ent_certificado.get().strip()
+        if not certificado:
+            messagebox.showwarning("Certificado obrigatório", "Informe o certificado digital.")
+            return
+
+        selecionados = self._coletar_selecionados_validados()
+        if not selecionados:
+            return
+
+        itens_config = [
+            {
+                "cnpj": cfg["cnpj"],
+                "razao_social": cfg.get("razao_social", ""),
+                "data_inicio": cfg["periodo"]["data_inicio"],
+                "hora_inicio": cfg["periodo"].get("hora_inicio"),
+                "data_fim": cfg["periodo"]["data_fim"],
+                "hora_fim": cfg["periodo"].get("hora_fim"),
+            }
+            for cfg in selecionados.values()
+        ]
+
+        self.cancelar_event.clear()
+        self._definir_estado_execucao(True)
+        self.prog_sol.set(0)
+        self.seg_sol_visao.set("Logs")
+        self._alternar_visao_solicitacao("Logs")
+
+        def _worker() -> None:
+            try:
+                lote_id = executar_lote_solicitacoes(
+                    certificado=certificado,
+                    itens_config=itens_config,
+                    repo=self.repo,
+                    cancelar_event=self.cancelar_event,
+                    status_cb=lambda m: (
+                        self._logar(m),
+                        self.after(0, lambda txt=m: self.lbl_status_sol.configure(text=txt)),
+                    ),
+                    progresso_cb=lambda atual, total, txt: self.after(
+                        0,
+                        lambda: (
+                            self.prog_sol.set(atual / max(total, 1)),
+                            self.lbl_status_sol.configure(text=txt),
+                        ),
+                    ),
+                )
+                self._logar(f"Lote #{lote_id} finalizado.")
+            except Exception as exc:
+                self._logar(f"ERRO: {exc}")
+                self.after(0, lambda err=str(exc): messagebox.showerror("Erro na execução", err))
+            finally:
+                self.after(0, lambda: self._definir_estado_execucao(False))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _iniciar_consulta_lote(self, lote_id: int) -> None:
+        if self.em_execucao:
+            return
+
+        pasta_destino = self.ent_pasta.get().strip()
+        if not pasta_destino:
+            messagebox.showwarning("Pasta inválida", "Informe a pasta de destino dos downloads.")
+            return
+
+        self.cancelar_event.clear()
+        self._definir_estado_execucao(True)
+        self.prog_dl.set(0)
+        self.seg_dl_visao.set("Logs")
+        self._alternar_visao_downloads("Logs")
+
+        def _worker() -> None:
+            try:
+                resumo = executar_consulta_lote_downloads(
+                    lote_id=lote_id,
+                    pasta_destino=pasta_destino,
+                    repo=self.repo,
+                    cancelar_event=self.cancelar_event,
+                    status_cb=lambda m: (
+                        self._logar(m),
+                        self.after(0, lambda txt=m: self.lbl_status_dl.configure(text=txt)),
+                    ),
+                    progresso_cb=lambda atual, total, txt: self.after(
+                        0,
+                        lambda: (
+                            self.prog_dl.set(atual / max(total, 1)),
+                            self.lbl_status_dl.configure(text=txt),
+                        ),
+                    ),
+                )
+                msg_fim = (
+                    f"Consulta do Lote #{lote_id} concluída: "
+                    f"{resumo['baixados']} arquivo(s) baixado(s), {resumo['atualizados']} item(ns) atualizado(s)."
+                )
+                self._logar(msg_fim)
+                self.after(0, lambda: messagebox.showinfo("Consulta concluída", msg_fim))
+            except Exception as exc:
+                self._logar(f"ERRO na consulta do Lote #{lote_id}: {exc}")
+                self.after(0, lambda err=str(exc): messagebox.showerror("Erro na consulta", err))
+            finally:
+                self.after(0, lambda: self._definir_estado_execucao(False))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def iniciar_interface() -> None:
+    """Configura o logger global e inicia o loop principal da interface customtkinter."""
+    logger = logging.getLogger("RoboESocial")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+        logger.addHandler(handler)
+
+    app = AppESocial()
+    app.mainloop()

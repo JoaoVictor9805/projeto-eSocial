@@ -63,6 +63,49 @@ def abrir_pagina_solicitacao(page: Page, timeout_ms: int = 20000) -> None:
     )
 
 
+def _capturar_numero_pedido_recem_criado(
+    page: Page,
+    dt_ini: str,
+    dt_fim: str,
+    timeout_ms: int = 10000,
+) -> str:
+    """
+    Após o redirecionamento para Consulta, dispara a consulta rápida e tenta capturar
+    o Número da Solicitação da linha mais recente compatível com o período enviado.
+    """
+    try:
+        btn_consultar = page.locator('input[type="submit"][value="Consultar"]')
+        if btn_consultar.count() == 0 or not btn_consultar.is_visible():
+            return ""
+        btn_consultar.click()
+
+        page.wait_for_function(
+            "() => { const t = document.querySelector('#DataTables_Table_0 tbody tr td'); return Boolean(t && t.offsetParent !== null); }",
+            timeout=timeout_ms,
+        )
+
+        numero = page.evaluate(
+            """
+            ([dtIni, dtFim]) => {
+                const linhas = document.querySelectorAll('#DataTables_Table_0 tbody tr');
+                for (const tr of linhas) {
+                    const tds = tr.querySelectorAll('td');
+                    if (tds.length < 5) continue;
+                    const det = (tds[3].innerText || '');
+                    if (det.includes(dtIni) && det.includes(dtFim)) {
+                        return (tds[0].innerText || '').trim();
+                    }
+                }
+                return '';
+            }
+            """,
+            [dt_ini, dt_fim],
+        )
+        return str(numero or "").strip()
+    except Exception:
+        return ""
+
+
 def solicitar_todos_eventos_periodo(
     page: Page,
     data_inicio: str,
@@ -70,6 +113,7 @@ def solicitar_todos_eventos_periodo(
     hora_inicio: str | None = None,
     hora_fim: str | None = None,
     salvar: bool = True,
+    capturar_numero_pedido: bool = True,
     timeout_ms: int = 20000,
 ) -> dict[str, Any]:
     """
@@ -171,8 +215,17 @@ def solicitar_todos_eventos_periodo(
         if "solicitação enviada com sucesso" in texto_pos_envio.lower()
         else "Solicitação enviada (redirecionado para Consulta)."
     )
+    numero_solicitacao = ""
+    if capturar_numero_pedido:
+        numero_solicitacao = _capturar_numero_pedido_recem_criado(
+            page=page,
+            dt_ini=dt_ini,
+            dt_fim=dt_fim,
+        )
+
     return {
         "salvo": True,
         "url_final": page.url,
         "mensagem": msg_sucesso,
+        "numero_solicitacao": numero_solicitacao,
     }

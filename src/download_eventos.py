@@ -255,3 +255,123 @@ def baixar_solicitacoes_disponiveis(
         "arquivos": arquivos_baixados,
         "itens_disponiveis": encontrados,
     }
+
+
+def _linha_corresponde_item(linha_tabela: dict[str, str], item_lote: dict[str, Any]) -> bool:
+    """Verifica se a linha da tabela de Consulta corresponde ao item registrado no lote."""
+    num_lote = str(item_lote.get("numero_solicitacao") or "").strip()
+    if num_lote:
+        return linha_tabela["numero"] == num_lote
+
+    dt_ini = str(item_lote.get("data_inicio") or "").strip()
+    dt_fim = str(item_lote.get("data_fim") or "").strip()
+    detalhamento = linha_tabela.get("detalhamento") or ""
+    return bool(dt_ini and dt_fim and dt_ini in detalhamento and dt_fim in detalhamento)
+
+
+def consultar_e_baixar_itens_lote(
+    page: Page,
+    itens_lote: list[dict[str, Any]],
+    pasta_empresa: Path | str,
+    timeout_ms: int = 60000,
+) -> list[dict[str, Any]]:
+    """
+    Para um CNPJ já ativo na página de Consulta (após `executar_consulta_todas_solicitacoes`),
+    localiza cada item pendente do lote na tabela, baixa os que estiverem 'Disponível para Baixar'
+    na `pasta_empresa` e retorna a lista com o status atualizado de cada item.
+    """
+    destino = Path(pasta_empresa)
+    resultados: list[dict[str, Any]] = []
+    pendentes: dict[int, dict[str, Any]] = {}
+
+    for item in itens_lote:
+        arq_existente = str(item.get("arquivo_baixado") or "").strip()
+        if item.get("status") == "Baixado" and arq_existente and Path(arq_existente).exists():
+            resultados.append({
+                "item_id": item["id"],
+                "numero_solicitacao": item.get("numero_solicitacao") or "",
+                "status": "Baixado",
+                "detalhe_status": "Arquivo já baixado anteriormente.",
+                "arquivo_baixado": arq_existente,
+            })
+        else:
+            pendentes[int(item["id"])] = item
+
+    if not pendentes:
+        return resultados
+
+    numeros_atribuidos: set[str] = set()
+    paginas_percorridas = 0
+
+    while pendentes:
+        paginas_percorridas += 1
+        linhas_visiveis = page.evaluate(_JS_LER_LINHAS_VISIVEIS)
+
+        for row in linhas_visiveis:
+            num_row = row["numero"]
+            if not num_row or num_row in numeros_atribuidos:
+                continue
+
+            item_id_match = None
+            for item_id, item_lote in pendentes.items():
+                if _linha_corresponde_item(row, item_lote):
+                    item_id_match = item_id
+                    break
+
+            if item_id_match is None:
+                continue
+
+            numeros_atribuidos.add(num_row)
+            pendentes.pop(item_id_match)
+            situacao = row["situacao"] or "Desconhecido"
+
+            if SITUACAO_DISPONIVEL.lower() in situacao.lower() and row["href_download"]:
+                link_baixar = page.locator(f'a.icone-baixar[href="{row["href_download"]}"]').first
+                link_baixar.wait_for(state="visible", timeout=5000)
+                caminho = _salvar_download_linha(
+                    page=page,
+                    link_baixar=link_baixar,
+                    numero_solicitacao=num_row,
+                    pasta_destino=destino,
+                    timeout_ms=timeout_ms,
+                )
+                resultados.append({
+                    "item_id": item_id_match,
+                    "numero_solicitacao": num_row,
+                    "status": "Baixado",
+                    "detalhe_status": f"Baixado em {destino.name}",
+                    "arquivo_baixado": str(caminho),
+                })
+            else:
+                sit_lower = situacao.lower()
+                if "solicitado" in sit_lower or "processamento" in sit_lower:
+                    detalhe = "Ainda não disponibilizado pelo eSocial."
+                else:
+                    detalhe = f"Situação no portal: {situacao}."
+                resultados.append({
+                    "item_id": item_id_match,
+                    "numero_solicitacao": num_row,
+                    "status": situacao,
+                    "detalhe_status": detalhe,
+                    "arquivo_baixado": "",
+                })
+
+            if not pendentes:
+                break
+
+        if not pendentes or not _avancar_proxima_pagina(page):
+            break
+
+    for item_id, item_lote in pendentes.items():
+        resultados.append({
+            "item_id": item_id,
+            "numero_solicitacao": str(item_lote.get("numero_solicitacao") or ""),
+            "status": "Não localizado",
+            "detalhe_status": "Solicitação não encontrada na tabela de Consulta.",
+            "arquivo_baixado": "",
+        })
+
+    logger.info(
+        f"[DOWNLOAD] Consulta de lote finalizada ({paginas_percorridas} página(s), {len(resultados)} item(ns))."
+    )
+    return resultados

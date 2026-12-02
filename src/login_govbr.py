@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from PIL import Image
+from PIL import Image, ImageGrab
 import pyautogui
 
 pyautogui.FAILSAFE = False
@@ -206,6 +206,7 @@ def iniciar_chrome_hibrido(url_login: str = URL_LOGIN):
         CHROME_PATH,
         f"--remote-debugging-port={CDP_PORT}",
         f"--user-data-dir={CHROME_USER_DATA}",
+        "--window-position=0,0",
         "--start-maximized",
         "--no-first-run",
         "--no-default-browser-check",
@@ -230,6 +231,8 @@ def focar_janela_segura(win, *args, **kwargs):
 
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if not user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, 3)  # SW_MAXIMIZE
 
         h_fore = user32.GetForegroundWindow()
         target_thread = user32.GetWindowThreadProcessId(hwnd, None)
@@ -366,8 +369,15 @@ def localizar_imagem(
         logger.warning(f"[IMAGEM] Erro ao abrir asset '{caminho_imagem.name}': {e}")
         return None
 
+    offset_x = 0
+    offset_y = 0
     try:
-        haystack = tela if tela is not None else pyautogui.screenshot()
+        if tela is not None:
+            haystack = tela
+        else:
+            haystack = ImageGrab.grab(all_screens=True)
+            offset_x = int(ctypes.windll.user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+            offset_y = int(ctypes.windll.user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
     except Exception as e:
         logger.warning(f"[IMAGEM] Erro ao capturar screenshot da tela: {e}")
         return None
@@ -395,7 +405,7 @@ def localizar_imagem(
                             f"[IMAGEM] '{caminho_imagem.name}' localizado com ajuste de escala {escala:.2f}x "
                             f"(confidence={conf:.2f})."
                         )
-                    return pyautogui.Point(int(centro.x), int(centro.y))
+                    return pyautogui.Point(int(centro.x) + offset_x, int(centro.y) + offset_y)
             except pyautogui.ImageNotFoundException:
                 continue
             except NotImplementedError:
@@ -407,7 +417,7 @@ def localizar_imagem(
                     box = pyautogui.locate(imagem_pil, haystack, grayscale=grayscale)
                     if box:
                         centro = pyautogui.center(box)
-                        return pyautogui.Point(int(centro.x), int(centro.y))
+                        return pyautogui.Point(int(centro.x) + offset_x, int(centro.y) + offset_y)
                 except pyautogui.ImageNotFoundException:
                     return None
                 except Exception as e_fallback:

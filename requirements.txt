@@ -4,3 +4,6 @@ pyautogui>=0.9.54
 pywinauto>=0.6.8
 pillow>=10.0.0
 opencv-python>=4.8.0
+
+# Interface Gráfica
+customtkinter>=5.2.0

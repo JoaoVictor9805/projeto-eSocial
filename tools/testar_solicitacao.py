@@ -74,7 +74,7 @@ def main():
 
     try:
         pagina_esocial = garantir_pagina_esocial(context, page)
-        cnpj_formatado = trocar_perfil_cnpj(pagina_esocial, cnpj=args.cnpj)
+        perfil = trocar_perfil_cnpj(pagina_esocial, cnpj=args.cnpj)
         abrir_pagina_solicitacao(pagina_esocial)
         resultado = solicitar_todos_eventos_periodo(
             page=pagina_esocial,
@@ -84,7 +84,8 @@ def main():
             hora_fim=args.hora_fim,
             salvar=not args.nao_salvar,
         )
-        resultado["cnpj"] = cnpj_formatado
+        resultado["cnpj"] = perfil["cnpj_formatado"]
+        resultado["razao_social"] = perfil["razao_social"]
         print("\n[RESULTADO]", resultado)
     finally:
         # Mantém o Chrome aberto e logado para novos testes

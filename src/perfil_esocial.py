@@ -13,6 +13,7 @@ SEL_CAMPO_CNPJ = "#procuradorCnpj"
 SEL_BTN_VERIFICAR_CNPJ = "#btn-verificar-procuracao-cnpj"
 SEL_MODULO_GERAL = "#geral"
 SEL_MENU_DOWNLOAD = "#menuDownload"
+SEL_LINK_SAIR = "#sairAplicacao"
 
 
 def normalizar_cnpj(cnpj: str) -> tuple[str, str]:
@@ -65,10 +66,34 @@ def garantir_pagina_esocial(
     return aba_alvo
 
 
-def trocar_perfil_cnpj(page: Page, cnpj: str, timeout_ms: int = 20000) -> str:
+def gerar_nome_pasta_empresa(razao_social: str, cnpj: str, max_nome: int = 45) -> str:
+    """
+    Gera nome de pasta seguro para o Windows no padrão `<NOME_ATE_45_CHARS> - <CNPJ_DIGITOS>`,
+    evitando colisões entre filiais e estouro do limite de caminho.
+    """
+    cnpj_digitos, _ = normalizar_cnpj(cnpj)
+    nome_limpo = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", str(razao_social or ""))
+    nome_limpo = re.sub(r"\s+", " ", nome_limpo).strip().rstrip(" .")
+    if not nome_limpo:
+        return cnpj_digitos
+
+    nome_curto = nome_limpo[:max_nome].rstrip(" .")
+    return f"{nome_curto} - {cnpj_digitos}"
+
+
+def _extrair_razao_social_home(texto_pagina: str, cnpj_formatado: str) -> str:
+    """Extrai a razão social exibida no cabeçalho 'Empregador: CNPJ - RAZÃO SOCIAL' da Home."""
+    match = re.search(rf"Empregador:\s*{re.escape(cnpj_formatado)}\s*-\s*([^\r\n]+)", texto_pagina)
+    if match:
+        return match.group(1).strip()
+    return ""
+
+
+def trocar_perfil_cnpj(page: Page, cnpj: str, timeout_ms: int = 20000) -> dict[str, str]:
     """
     Acessa 'Trocar Perfil/Módulo', seleciona Procurador PJ, verifica o CNPJ informado
     e clica no módulo 'Geral' para retornar à página inicial com o empregador ativo.
+    Retorna dicionário com `cnpj_digitos`, `cnpj_formatado` e `razao_social`.
     """
     cnpj_digitos, cnpj_formatado = normalizar_cnpj(cnpj)
     logger.info(f"[PERFIL] Trocando para o CNPJ representado: {cnpj_formatado}")
@@ -122,8 +147,13 @@ def trocar_perfil_cnpj(page: Page, cnpj: str, timeout_ms: int = 20000) -> str:
             f"O módulo Geral abriu, mas o CNPJ {cnpj_formatado} não apareceu como empregador ativo na Home."
         )
 
-    logger.info(f"[PERFIL] CNPJ {cnpj_formatado} ativo na Home.")
-    return cnpj_formatado
+    razao_social = _extrair_razao_social_home(texto_pagina, cnpj_formatado)
+    logger.info(f"[PERFIL] CNPJ {cnpj_formatado} ativo na Home ({razao_social or 'Razão social não exibida'}).")
+    return {
+        "cnpj_digitos": cnpj_digitos,
+        "cnpj_formatado": cnpj_formatado,
+        "razao_social": razao_social,
+    }
 
 
 def abrir_submenu_download(
@@ -146,3 +176,38 @@ def abrir_submenu_download(
 
     page.wait_for_url(url_glob_esperada, timeout=timeout_ms)
     page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+
+
+def sair_portal_esocial(page: Page, timeout_ms: int = 10000) -> bool:
+    """
+    Executa o logout limpo do portal eSocial clicando em 'SAIR' (#sairAplicacao)
+    e confirmando no modal 'Deseja realmente sair?' antes de fechar o navegador.
+    """
+    try:
+        if page.is_closed():
+            return False
+
+        btn_sair = page.locator(SEL_LINK_SAIR)
+        if btn_sair.count() == 0 or not btn_sair.first.is_visible():
+            return False
+
+        logger.info("[SESSAO] Encerrando sessão no portal (SAIR)...")
+        btn_sair.first.click()
+
+        dialog = page.get_by_role("dialog", name="Deseja realmente sair?")
+        dialog.wait_for(state="visible", timeout=timeout_ms)
+        dialog.get_by_role("button", name="Sair").click()
+
+        try:
+            page.wait_for_function(
+                "() => document.body && document.body.innerText.toLowerCase().includes('sessão no sistema foi encerrada')",
+                timeout=timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            page.wait_for_load_state("domcontentloaded", timeout=5000)
+
+        logger.info("[SESSAO] Sessão encerrada com sucesso no portal.")
+        return True
+    except Exception as exc:
+        logger.warning(f"[SESSAO] Não foi possível concluir o logout via botão SAIR: {exc}")
+        return False
