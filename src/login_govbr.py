@@ -83,6 +83,7 @@ def obter_caminho_recurso(caminho_relativo: str) -> Path:
 
 # Imagens de referência para o login físico via PyAutoGUI
 _caminho_assets = obter_caminho_recurso("assets/capturasDeTela")
+
 if _caminho_assets.exists():
     IMG_DIR = _caminho_assets
 else:
@@ -311,8 +312,50 @@ def _carregar_imagem_pil(caminho_imagem: Path) -> Image.Image:
         return img.copy()
 
 
-def localizar_imagem(caminho_imagem: Path, confidence: float = 0.8):
-    """Localiza o centro da imagem na tela com tolerância a ClearType (grayscale)."""
+def _obter_escalas_dpi() -> list[float]:
+    """
+    Retorna os fatores de escala a testar no template matching, priorizando 1.0x e
+    o fator de DPI atual do Windows para suportar assets capturados em monitores diferentes.
+    """
+    escalas = [1.0]
+    try:
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi > 0:
+            fator_atual = round(dpi / 96.0, 2)
+            for fator in (fator_atual, round(1.0 / fator_atual, 2)):
+                if fator > 0 and fator not in escalas:
+                    escalas.append(fator)
+    except Exception:
+        pass
+
+    for fator in (1.25, 1.5, 0.8, 1.1, 0.9, 1.75, 2.0, 0.75, 0.67):
+        if fator not in escalas:
+            escalas.append(fator)
+
+    return escalas
+
+
+def _redimensionar_pil(imagem: Image.Image, escala: float) -> Image.Image:
+    """Redimensiona uma imagem PIL pelo fator informado usando interpolação LANCZOS."""
+    if abs(escala - 1.0) < 1e-3:
+        return imagem
+    resampling = Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS
+    largura = max(1, round(imagem.width * escala))
+    altura = max(1, round(imagem.height * escala))
+    return imagem.resize((largura, altura), resampling)
+
+
+def localizar_imagem(
+    caminho_imagem: Path,
+    confidence: float = 0.8,
+    grayscale: bool = True,
+    tentar_fallback_conf: bool = True,
+    tela: Optional[Image.Image] = None,
+):
+    """
+    Localiza o centro da imagem na tela com tolerância a ClearType (grayscale)
+    e compensação automática de escala/DPI entre monitores (multi-escala).
+    """
     if not caminho_imagem.exists():
         logger.warning(f"[IMAGEM] Asset não encontrado em: {caminho_imagem}")
         return None
@@ -323,30 +366,59 @@ def localizar_imagem(caminho_imagem: Path, confidence: float = 0.8):
         logger.warning(f"[IMAGEM] Erro ao abrir asset '{caminho_imagem.name}': {e}")
         return None
 
-    for conf in (confidence, max(0.65, confidence - 0.1)):
-        try:
-            pos = pyautogui.locateCenterOnScreen(imagem_pil, confidence=conf, grayscale=True)
-            if pos:
-                return pos
-        except pyautogui.ImageNotFoundException:
-            continue
-        except NotImplementedError:
-            logger.error(
-                "[IMAGEM] OpenCV (opencv-python) não está instalado; não é possível usar 'confidence'. "
-                "Tentando correspondência exata sem 'confidence'."
-            )
+    try:
+        haystack = tela if tela is not None else pyautogui.screenshot()
+    except Exception as e:
+        logger.warning(f"[IMAGEM] Erro ao capturar screenshot da tela: {e}")
+        return None
+
+    niveis_conf = (confidence, max(0.65, confidence - 0.1)) if tentar_fallback_conf else (confidence,)
+    escalas = _obter_escalas_dpi()
+
+    for conf in niveis_conf:
+        for escala in escalas:
+            imagem_teste = _redimensionar_pil(imagem_pil, escala)
+            if (
+                imagem_teste.width < 4
+                or imagem_teste.height < 4
+                or imagem_teste.width > haystack.width
+                or imagem_teste.height > haystack.height
+            ):
+                continue
+
             try:
-                pos = pyautogui.locateCenterOnScreen(imagem_pil, grayscale=True)
-                if pos:
-                    return pos
+                box = pyautogui.locate(imagem_teste, haystack, confidence=conf, grayscale=grayscale)
+                if box:
+                    centro = pyautogui.center(box)
+                    if abs(escala - 1.0) >= 1e-3:
+                        logger.info(
+                            f"[IMAGEM] '{caminho_imagem.name}' localizado com ajuste de escala {escala:.2f}x "
+                            f"(confidence={conf:.2f})."
+                        )
+                    return pyautogui.Point(int(centro.x), int(centro.y))
             except pyautogui.ImageNotFoundException:
+                continue
+            except NotImplementedError:
+                logger.error(
+                    "[IMAGEM] OpenCV (opencv-python) não está instalado; não é possível usar 'confidence'. "
+                    "Tentando correspondência exata sem 'confidence'."
+                )
+                try:
+                    box = pyautogui.locate(imagem_pil, haystack, grayscale=grayscale)
+                    if box:
+                        centro = pyautogui.center(box)
+                        return pyautogui.Point(int(centro.x), int(centro.y))
+                except pyautogui.ImageNotFoundException:
+                    return None
+                except Exception as e_fallback:
+                    logger.warning(f"[IMAGEM] Falha na busca exata por '{caminho_imagem.name}': {e_fallback}")
+                    return None
                 return None
-            except Exception as e_fallback:
-                logger.warning(f"[IMAGEM] Falha na busca exata por '{caminho_imagem.name}': {e_fallback}")
-                return None
-            return None
-        except Exception as e:
-            logger.warning(f"[IMAGEM] Erro ao localizar '{caminho_imagem.name}' (confidence={conf:.2f}): {e}")
+            except Exception as e:
+                logger.warning(
+                    f"[IMAGEM] Erro ao localizar '{caminho_imagem.name}' "
+                    f"(escala={escala:.2f}, confidence={conf:.2f}): {e}"
+                )
 
     return None
 
@@ -413,6 +485,7 @@ def detectar_presenca_captcha() -> bool:
     3. Inspeção UIA no Windows procurando por termos explícitos do desafio hCaptcha.
     """
     teal_count = 0
+    shot = None
     try:
         shot = pyautogui.screenshot()
         w, h = shot.size
@@ -432,10 +505,13 @@ def detectar_presenca_captcha() -> bool:
 
     try:
         if IMG_CAPTCHA_HAND.exists():
-            try:
-                pos_hand = pyautogui.locateCenterOnScreen(_carregar_imagem_pil(IMG_CAPTCHA_HAND), confidence=0.85)
-            except pyautogui.ImageNotFoundException:
-                pos_hand = None
+            pos_hand = localizar_imagem(
+                IMG_CAPTCHA_HAND,
+                confidence=0.85,
+                grayscale=False,
+                tentar_fallback_conf=False,
+                tela=shot,
+            )
             if pos_hand:
                 logger.warning(
                     f"[CAPTCHA] Desafio hCaptcha detectado pelo ícone da mãozinha em ({pos_hand.x}, {pos_hand.y})!"
@@ -443,10 +519,13 @@ def detectar_presenca_captcha() -> bool:
                 return True
 
         if IMG_CAPTCHA_AVANCAR.exists():
-            try:
-                pos_avancar = pyautogui.locateCenterOnScreen(_carregar_imagem_pil(IMG_CAPTCHA_AVANCAR), confidence=0.85)
-            except pyautogui.ImageNotFoundException:
-                pos_avancar = None
+            pos_avancar = localizar_imagem(
+                IMG_CAPTCHA_AVANCAR,
+                confidence=0.85,
+                grayscale=False,
+                tentar_fallback_conf=False,
+                tela=shot,
+            )
             if pos_avancar:
                 if teal_count >= 300:
                     logger.warning(
