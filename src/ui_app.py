@@ -1,7 +1,8 @@
+import calendar
 import logging
 import sys
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog
 from typing import Any
@@ -10,9 +11,13 @@ import customtkinter as ctk
 
 from src.importacao_planilha import importar_empresas_planilha
 from src.login_govbr import CERTIFICADO_PADRAO
-from src.orquestrador import executar_consulta_lote_downloads, executar_lote_solicitacoes
-from src.perfil_esocial import normalizar_cnpj
-from src.repositorio_sqlite import RepositorioESocial
+from src.orquestrador import (
+    _validar_limite_diario_por_cnpj,
+    executar_consulta_lote_downloads,
+    executar_lote_solicitacoes,
+)
+from src.perfil_esocial import GovBrIndisponivelError, normalizar_cnpj
+from src.repositorio_sqlite import DIAS_EXPIRACAO_LOTE, RepositorioESocial
 from src.solicitacao_eventos import _separar_hora_minuto, _validar_data_br
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -38,8 +43,6 @@ def _validar_config_periodo(
     d2 = datetime.strptime(dt_fim, "%d/%m/%Y")
     if d2 < d1:
         raise ValueError("A data final não pode ser anterior à data inicial.")
-    if (d2 - d1).days > 31:
-        raise ValueError("O eSocial permite intervalo máximo de 31 dias por solicitação.")
 
     if dt_ini == dt_fim:
         h_ini, m_ini = _separar_hora_minuto(hora_inicio or "00:00")
@@ -59,11 +62,40 @@ def _validar_config_periodo(
     }
 
 
+def _dividir_periodo_por_mes(periodo: dict[str, Any]) -> list[dict[str, Any]]:
+    """Divide períodos maiores que 1 mês por mês calendário (cada sub-período <= 31 dias)."""
+    d1 = datetime.strptime(periodo["data_inicio"], "%d/%m/%Y").date()
+    d2 = datetime.strptime(periodo["data_fim"], "%d/%m/%Y").date()
+    subperiodos: list[dict[str, Any]] = []
+    cur = d1
+    while cur <= d2:
+        ultimo_dia = calendar.monthrange(cur.year, cur.month)[1]
+        fim_sub = min(d2, cur.replace(day=ultimo_dia))
+        if cur == fim_sub:
+            subperiodos.append({
+                "data_inicio": cur.strftime("%d/%m/%Y"),
+                "data_fim": fim_sub.strftime("%d/%m/%Y"),
+                "hora_inicio": periodo.get("hora_inicio") or "00:00",
+                "hora_fim": periodo.get("hora_fim") or "23:50",
+            })
+        else:
+            subperiodos.append({
+                "data_inicio": cur.strftime("%d/%m/%Y"),
+                "data_fim": fim_sub.strftime("%d/%m/%Y"),
+                "hora_inicio": None,
+                "hora_fim": None,
+            })
+        cur = fim_sub + timedelta(days=1)
+    return subperiodos
+
+
 def _cor_status(status: str) -> str:
     """Define a cor de destaque do status no relatório do lote."""
     s = (status or "").lower()
     if s == "baixado":
         return "#2e8b57"
+    if "indispon" in s:
+        return "#6c757d"
     if "disponível" in s:
         return "#1f6aa5"
     if "erro" in s or "não localizado" in s or "cancelado" in s:
@@ -764,6 +796,19 @@ class AppESocial(ctk.CTk):
             command=self._recarregar_cards_downloads,
         ).pack(side="right")
 
+        self.var_apenas_solicitados = ctk.BooleanVar(value=False)
+        ctk.CTkCheckBox(
+            barra_visao,
+            text="Baixar apenas itens 'Solicitado's",
+            variable=self.var_apenas_solicitados,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=0,
+            border_width=2,
+            fg_color="#6c757d",
+            hover_color="#5a6268",
+        ).pack(side="right", padx=(0, 12))
+
         self.scroll_lotes = ctk.CTkScrollableFrame(frame_lotes_card)
         self.scroll_lotes.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
@@ -813,9 +858,25 @@ class AppESocial(ctk.CTk):
             widget.destroy()
         self._dl_cards_lotes.clear()
 
+        self.repo.expirar_lotes_antigos(DIAS_EXPIRACAO_LOTE)
         lotes = self.repo.listar_lotes_resumo()
-        ids_validos = {l["id"] for l in lotes}
-        if self._lote_selecionado_id not in ids_validos:
+        hoje = datetime.now().date()
+        dias_por_lote: dict[int, int] = {}
+        lotes_validos: set[int] = set()
+        for l in lotes:
+            try:
+                dt_lote = datetime.strptime(str(l["criado_em"])[:10], "%Y-%m-%d").date()
+                dias = (hoje - dt_lote).days
+            except ValueError:
+                dias = 0
+            dias_por_lote[l["id"]] = dias
+            so_erros = (l["total_itens"] or 0) == 0 or (l["total_erros"] or 0) >= (
+                l["total_itens"] or 0
+            )
+            if not so_erros and dias < DIAS_EXPIRACAO_LOTE:
+                lotes_validos.add(l["id"])
+
+        if self._lote_selecionado_id not in lotes_validos:
             self._lote_selecionado_id = None
 
         if not lotes:
@@ -849,10 +910,18 @@ class AppESocial(ctk.CTk):
             dir_btns = ctk.CTkFrame(card, fg_color="transparent")
             dir_btns.pack(side="right", padx=12, pady=8)
 
+            dias_lote = dias_por_lote.get(lid, 0)
+            expirado = dias_lote >= DIAS_EXPIRACAO_LOTE
+            so_erros = (lote["total_itens"] or 0) == 0 or (lote["total_erros"] or 0) >= (
+                lote["total_itens"] or 0
+            )
+            bloqueado = expirado or so_erros
+            texto_btn = "Expirado (8+ dias)" if expirado else ("Somente Erros" if so_erros else "Selecionar")
             btn_sel = ctk.CTkButton(
                 dir_btns,
-                text="Selecionar",
+                text=texto_btn,
                 width=140,
+                state="disabled" if bloqueado else "normal",
                 command=lambda lote_id=lid: self._selecionar_lote(lote_id),
             )
             btn_sel.pack(pady=(0, 4))
@@ -864,7 +933,8 @@ class AppESocial(ctk.CTk):
                 command=lambda l=lote: self._abrir_relatorio_lote(l),
             ).pack()
 
-            self._dl_cards_lotes[lid] = (card, btn_sel)
+            if not bloqueado:
+                self._dl_cards_lotes[lid] = (card, btn_sel)
 
         self._atualizar_destaque_lotes()
 
@@ -1029,17 +1099,24 @@ class AppESocial(ctk.CTk):
         if not selecionados:
             return
 
-        itens_config = [
-            {
-                "cnpj": cfg["cnpj"],
-                "razao_social": cfg.get("razao_social", ""),
-                "data_inicio": cfg["periodo"]["data_inicio"],
-                "hora_inicio": cfg["periodo"].get("hora_inicio"),
-                "data_fim": cfg["periodo"]["data_fim"],
-                "hora_fim": cfg["periodo"].get("hora_fim"),
-            }
-            for cfg in selecionados.values()
-        ]
+        itens_config: list[dict[str, Any]] = []
+        for cfg in selecionados.values():
+            for sub_per in _dividir_periodo_por_mes(cfg["periodo"]):
+                itens_config.append({
+                    "cnpj": cfg["cnpj"],
+                    "razao_social": cfg.get("razao_social", ""),
+                    "data_inicio": sub_per["data_inicio"],
+                    "hora_inicio": sub_per.get("hora_inicio"),
+                    "data_fim": sub_per["data_fim"],
+                    "hora_fim": sub_per.get("hora_fim"),
+                })
+
+        try:
+            _validar_limite_diario_por_cnpj(itens_config, self.repo)
+        except ValueError as exc:
+            self._logar(str(exc))
+            self._exibir_feedback("sol", str(exc), "erro")
+            return
 
         self.cancelar_event.clear()
         self._exibir_feedback("sol", "", "neutro")
@@ -1083,6 +1160,16 @@ class AppESocial(ctk.CTk):
                             "sol", f"Lote #{lid} concluído com sucesso.", "sucesso"
                         ),
                     )
+            except GovBrIndisponivelError as exc:
+                msg_indisp = f"eSocial indisponível: {exc}"
+                self._logar(msg_indisp)
+                self.after(
+                    0,
+                    lambda m=msg_indisp: (
+                        self.lbl_status_sol.configure(text="eSocial indisponível."),
+                        self._exibir_feedback("sol", m, "erro"),
+                    ),
+                )
             except Exception as exc:
                 self._logar(f"ERRO: {exc}")
                 self.after(
@@ -1105,6 +1192,7 @@ class AppESocial(ctk.CTk):
             )
             return
 
+        apenas_solicitados = self.var_apenas_solicitados.get()
         self.cancelar_event.clear()
         self._exibir_feedback("dl", "", "neutro")
         self._definir_estado_execucao(True)
@@ -1119,6 +1207,7 @@ class AppESocial(ctk.CTk):
                     pasta_destino=pasta_destino,
                     repo=self.repo,
                     cancelar_event=self.cancelar_event,
+                    apenas_solicitados=apenas_solicitados,
                     status_cb=lambda m: (
                         self._logar(m),
                         self.after(0, lambda txt=m: self.lbl_status_dl.configure(text=txt)),
@@ -1145,6 +1234,16 @@ class AppESocial(ctk.CTk):
                     )
                 else:
                     self.after(0, lambda msg=msg_fim: self._exibir_feedback("dl", msg, "sucesso"))
+            except GovBrIndisponivelError as exc:
+                msg_indisp = f"eSocial indisponível: {exc}"
+                self._logar(msg_indisp)
+                self.after(
+                    0,
+                    lambda m=msg_indisp: (
+                        self.lbl_status_dl.configure(text="eSocial indisponível."),
+                        self._exibir_feedback("dl", m, "erro"),
+                    ),
+                )
             except Exception as exc:
                 self._logar(f"ERRO na consulta do Lote #{lote_id}: {exc}")
                 self.after(

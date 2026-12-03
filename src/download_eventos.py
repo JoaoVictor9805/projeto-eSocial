@@ -274,6 +274,7 @@ def consultar_e_baixar_itens_lote(
     itens_lote: list[dict[str, Any]],
     pasta_empresa: Path | str,
     timeout_ms: int = 60000,
+    lote_com_7_dias: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Para um CNPJ já ativo na página de Consulta (após `executar_consulta_todas_solicitacoes`),
@@ -344,14 +345,21 @@ def consultar_e_baixar_itens_lote(
                 })
             else:
                 sit_lower = situacao.lower()
-                if "solicitado" in sit_lower or "processamento" in sit_lower:
+                if lote_com_7_dias and any(
+                    k in sit_lower for k in ("indispon", "expirad", "exclu")
+                ):
+                    status_item = "Indisponível"
+                    detalhe = f"Indisponível para download no portal (7 dias) - {situacao}."
+                elif "solicitado" in sit_lower or "processamento" in sit_lower:
+                    status_item = situacao
                     detalhe = "Ainda não disponibilizado pelo eSocial."
                 else:
+                    status_item = situacao
                     detalhe = f"Situação no portal: {situacao}."
                 resultados.append({
                     "item_id": item_id_match,
                     "numero_solicitacao": num_row,
-                    "status": situacao,
+                    "status": status_item,
                     "detalhe_status": detalhe,
                     "arquivo_baixado": "",
                 })
@@ -363,11 +371,17 @@ def consultar_e_baixar_itens_lote(
             break
 
     for item_id, item_lote in pendentes.items():
+        if lote_com_7_dias:
+            status_nao_loc = "Indisponível"
+            detalhe_nao_loc = "Indisponível para download no portal após 7 dias (não localizado)."
+        else:
+            status_nao_loc = "Não localizado"
+            detalhe_nao_loc = "Solicitação não encontrada na tabela de Consulta."
         resultados.append({
             "item_id": item_id,
             "numero_solicitacao": str(item_lote.get("numero_solicitacao") or ""),
-            "status": "Não localizado",
-            "detalhe_status": "Solicitação não encontrada na tabela de Consulta.",
+            "status": status_nao_loc,
+            "detalhe_status": detalhe_nao_loc,
             "arquivo_baixado": "",
         })
 

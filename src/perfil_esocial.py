@@ -16,6 +16,29 @@ SEL_BTN_VERIFICAR_CNPJ = "#btn-verificar-procuracao-cnpj"
 SEL_MODULO_GERAL = "#geral"
 SEL_MENU_DOWNLOAD = "#menuDownload"
 SEL_LINK_SAIR = "#sairAplicacao"
+TRECHOS_GOVBR_INDISPONIVEL = (
+    "sistema gov.br está indisponível",
+    "gov.br está indisponível",
+)
+
+
+class GovBrIndisponivelError(RuntimeError):
+    """Levantada quando o portal exibe indisponibilidade temporária do GOV.BR."""
+
+
+def verificar_govbr_indisponivel(page: Page) -> None:
+    """Verifica se a página atual exibe a mensagem de indisponibilidade do GOV.BR."""
+    if page is None or page.is_closed():
+        return
+    try:
+        texto = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+    except Exception:
+        return
+    texto_norm = " ".join(texto.lower().split())
+    if any(trecho in texto_norm for trecho in TRECHOS_GOVBR_INDISPONIVEL):
+        raise GovBrIndisponivelError(
+            "Prezado usuário, no momento o sistema GOV.BR está indisponível."
+        )
 
 
 def normalizar_cnpj(cnpj: str) -> tuple[str, str]:

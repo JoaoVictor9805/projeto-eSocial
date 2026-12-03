@@ -1,4 +1,5 @@
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import datetime
 import logging
 import threading
 from pathlib import Path
@@ -11,15 +12,23 @@ from src.download_eventos import (
 )
 from src.login_govbr import autenticar_com_certificado, conectar_playwright_cdp, fechar_navegador
 from src.perfil_esocial import (
+    GovBrIndisponivelError,
     garantir_pagina_esocial,
     gerar_nome_pasta_empresa,
     sair_portal_esocial,
     trocar_perfil_cnpj,
+    verificar_govbr_indisponivel,
 )
-from src.repositorio_sqlite import RepositorioESocial
+from src.repositorio_sqlite import (
+    DIAS_EXPIRACAO_LOTE,
+    LIMITE_PEDIDOS_DIA_POR_CNPJ,
+    RepositorioESocial,
+)
 from src.solicitacao_eventos import abrir_pagina_solicitacao, solicitar_todos_eventos_periodo
 
 logger = logging.getLogger("RoboESocial")
+MAX_TENTATIVAS_GOVBR = 5
+ESPERA_RECONEXAO_GOVBR_S = 5
 
 CallbackStatus = Callable[[str], None]
 CallbackProgresso = Callable[[int, int, str], None]
@@ -112,7 +121,28 @@ def _conectar_sessao_autenticada(
 
     playwright_mgr, browser, context, page = conectar_playwright_cdp(slow_mo_ms=2000)
     pagina = garantir_pagina_esocial(context, page)
+    verificar_govbr_indisponivel(pagina)
     return playwright_mgr, browser, context, pagina
+
+
+def _validar_limite_diario_por_cnpj(
+    itens_config: list[dict[str, Any]],
+    repo: RepositorioESocial,
+) -> None:
+    """Garante que nenhum CNPJ ultrapasse 100 pedidos no mesmo dia."""
+    novos_por_cnpj = Counter(str(it["cnpj"]) for it in itens_config)
+    ja_feitos = repo.contar_pedidos_hoje_por_cnpj(list(novos_por_cnpj.keys()))
+    excedidos: list[str] = []
+    for cnpj, qtd_nova in novos_por_cnpj.items():
+        qtd_hoje = ja_feitos.get(cnpj, 0)
+        if qtd_hoje + qtd_nova > LIMITE_PEDIDOS_DIA_POR_CNPJ:
+            cnpj_fmt = f"{cnpj[:2]}.{cnpj[2:5]}.{cnpj[5:8]}/{cnpj[8:12]}-{cnpj[12:]}" if len(cnpj) == 14 else cnpj
+            excedidos.append(f"{cnpj_fmt} (hoje: {qtd_hoje}, novos: {qtd_nova})")
+    if excedidos:
+        raise ValueError(
+            f"Limite diário de {LIMITE_PEDIDOS_DIA_POR_CNPJ} pedidos/dia por CNPJ excedido: "
+            + "; ".join(excedidos)
+        )
 
 
 def executar_lote_solicitacoes(
@@ -129,74 +159,136 @@ def executar_lote_solicitacoes(
     Cria o lote no SQLite, autentica no portal e executa a solicitação de eventos
     para cada CNPJ configurado, atualizando status e número do pedido no banco.
     """
+    _validar_limite_diario_por_cnpj(itens_config, repo)
     lote_id = repo.criar_lote(certificado=certificado, itens=itens_config)
     itens = repo.obter_itens_lote(lote_id)
     total = len(itens)
     _notificar(status_cb, f"Lote #{lote_id} registrado com {total} empresa(s).")
 
     com_ok = _inicializar_com_thread()
-    playwright_mgr = browser = context = page = None
-    try:
-        playwright_mgr, browser, context, page = _conectar_sessao_autenticada(
-            certificado,
-            cancelar_event,
-            status_cb,
-            ao_iniciar_login=ao_iniciar_login,
-            ao_finalizar_login=ao_finalizar_login,
-        )
+    indice_atual = 0
+    tentativas_govbr = 0
 
-        for idx, item in enumerate(itens, start=1):
+    try:
+        while indice_atual < total:
             if cancelar_event.is_set():
-                repo.atualizar_item_solicitacao(
-                    item["id"], status="Cancelado", detalhe_status="Execução cancelada pelo usuário."
-                )
+                for rest in itens[indice_atual:]:
+                    repo.atualizar_item_solicitacao(
+                        rest["id"], status="Cancelado", detalhe_status="Execução cancelada pelo usuário."
+                    )
                 _notificar(status_cb, "Execução cancelada pelo usuário.")
                 break
 
-            cnpj_fmt = item["cnpj_formatado"]
-            if progresso_cb:
-                progresso_cb(idx - 1, total, f"Processando {cnpj_fmt} ({idx}/{total})")
+            playwright_mgr = browser = context = page = None
+            reiniciar_por_govbr = False
 
             try:
-                _notificar(status_cb, f"[{idx}/{total}] Trocando perfil para {cnpj_fmt}...")
-                perfil = trocar_perfil_cnpj(page, cnpj=item["cnpj_digitos"])
-                razao = perfil.get("razao_social") or item.get("razao_social") or ""
-                if razao:
-                    repo.upsert_empresa(item["cnpj_digitos"], razao)
+                playwright_mgr, browser, context, page = _conectar_sessao_autenticada(
+                    certificado,
+                    cancelar_event,
+                    status_cb,
+                    ao_iniciar_login=ao_iniciar_login,
+                    ao_finalizar_login=ao_finalizar_login,
+                )
 
-                abrir_pagina_solicitacao(page)
-                res = solicitar_todos_eventos_periodo(
-                    page=page,
-                    data_inicio=item["data_inicio"],
-                    data_fim=item["data_fim"],
-                    hora_inicio=item.get("hora_inicio"),
-                    hora_fim=item.get("hora_fim"),
-                    salvar=True,
-                )
-                num_pedido = res.get("numero_solicitacao") or ""
-                repo.atualizar_item_solicitacao(
-                    item_id=item["id"],
-                    status="Solicitado",
-                    numero_solicitacao=num_pedido,
-                    detalhe_status=res.get("mensagem") or "Solicitação enviada.",
-                    razao_social=razao,
-                )
+                while indice_atual < total:
+                    if cancelar_event.is_set():
+                        for rest in itens[indice_atual:]:
+                            repo.atualizar_item_solicitacao(
+                                rest["id"],
+                                status="Cancelado",
+                                detalhe_status="Execução cancelada pelo usuário.",
+                            )
+                        _notificar(status_cb, "Execução cancelada pelo usuário.")
+                        indice_atual = total
+                        break
+
+                    item = itens[indice_atual]
+                    idx = indice_atual + 1
+                    cnpj_fmt = item["cnpj_formatado"]
+                    if progresso_cb:
+                        progresso_cb(idx - 1, total, f"Processando {cnpj_fmt} ({idx}/{total})")
+
+                    try:
+                        verificar_govbr_indisponivel(page)
+                        _notificar(status_cb, f"[{idx}/{total}] Trocando perfil para {cnpj_fmt}...")
+                        perfil = trocar_perfil_cnpj(page, cnpj=item["cnpj_digitos"])
+                        verificar_govbr_indisponivel(page)
+                        razao = perfil.get("razao_social") or item.get("razao_social") or ""
+                        if razao:
+                            repo.upsert_empresa(item["cnpj_digitos"], razao)
+
+                        abrir_pagina_solicitacao(page)
+                        verificar_govbr_indisponivel(page)
+                        res = solicitar_todos_eventos_periodo(
+                            page=page,
+                            data_inicio=item["data_inicio"],
+                            data_fim=item["data_fim"],
+                            hora_inicio=item.get("hora_inicio"),
+                            hora_fim=item.get("hora_fim"),
+                            salvar=True,
+                        )
+                        verificar_govbr_indisponivel(page)
+                        num_pedido = res.get("numero_solicitacao") or ""
+                        repo.atualizar_item_solicitacao(
+                            item_id=item["id"],
+                            status="Solicitado",
+                            numero_solicitacao=num_pedido,
+                            detalhe_status=res.get("mensagem") or "Solicitação enviada.",
+                            razao_social=razao,
+                        )
+                        _notificar(
+                            status_cb,
+                            f"[{idx}/{total}] {cnpj_fmt} -> Solicitado (pedido: {num_pedido or 'não capturado'}).",
+                        )
+                        tentativas_govbr = 0
+                        indice_atual += 1
+                        if progresso_cb:
+                            progresso_cb(idx, total, f"Concluído {idx}/{total}")
+                    except GovBrIndisponivelError:
+                        raise
+                    except Exception as exc:
+                        verificar_govbr_indisponivel(page)
+                        repo.atualizar_item_solicitacao(
+                            item_id=item["id"],
+                            status="Erro",
+                            detalhe_status=str(exc),
+                        )
+                        _notificar(status_cb, f"[{idx}/{total}] Erro em {cnpj_fmt}: {exc}")
+                        indice_atual += 1
+                        if progresso_cb:
+                            progresso_cb(idx, total, f"Concluído {idx}/{total}")
+            except GovBrIndisponivelError as exc:
+                tentativas_govbr += 1
+                item_parado = itens[indice_atual]
+                cnpj_parado = item_parado["cnpj_formatado"]
+                if tentativas_govbr >= MAX_TENTATIVAS_GOVBR:
+                    repo.atualizar_item_solicitacao(
+                        item_id=item_parado["id"],
+                        status="Erro",
+                        detalhe_status=f"{exc} (limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido)",
+                    )
+                    _notificar(
+                        status_cb,
+                        f"[GOV.BR INDISPONÍVEL] Limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido em {cnpj_parado}. Execução finalizada.",
+                    )
+                    raise GovBrIndisponivelError(
+                        f"eSocial está indisponível após {MAX_TENTATIVAS_GOVBR} tentativas."
+                    ) from exc
+                reiniciar_por_govbr = True
                 _notificar(
                     status_cb,
-                    f"[{idx}/{total}] {cnpj_fmt} -> Solicitado (pedido: {num_pedido or 'não capturado'}).",
+                    f"[GOV.BR INDISPONÍVEL] {exc} Encerrando navegador e retomando a partir de "
+                    f"{cnpj_parado} (tentativa {tentativas_govbr}/{MAX_TENTATIVAS_GOVBR})...",
                 )
-            except Exception as exc:
-                repo.atualizar_item_solicitacao(
-                    item_id=item["id"],
-                    status="Erro",
-                    detalhe_status=str(exc),
+            finally:
+                _encerrar_sessao_e_navegador(
+                    playwright_mgr, browser, context, page, status_cb=status_cb
                 )
-                _notificar(status_cb, f"[{idx}/{total}] Erro em {cnpj_fmt}: {exc}")
 
-            if progresso_cb:
-                progresso_cb(idx, total, f"Concluído {idx}/{total}")
+            if reiniciar_por_govbr and not cancelar_event.is_set():
+                cancelar_event.wait(ESPERA_RECONEXAO_GOVBR_S)
     finally:
-        _encerrar_sessao_e_navegador(playwright_mgr, browser, context, page, status_cb=status_cb)
         _finalizar_com_thread(com_ok)
 
     return lote_id
@@ -207,6 +299,7 @@ def executar_consulta_lote_downloads(
     pasta_destino: Path | str,
     repo: RepositorioESocial,
     cancelar_event: threading.Event,
+    apenas_solicitados: bool = False,
     status_cb: CallbackStatus | None = None,
     progresso_cb: CallbackProgresso | None = None,
     ao_iniciar_login: Callable[[], None] | None = None,
@@ -215,103 +308,208 @@ def executar_consulta_lote_downloads(
     """
     Autentica com o certificado do lote, consulta cada CNPJ na aba Download -> Consulta,
     baixa os pedidos 'Disponível para Baixar' organizados por nome da empresa e atualiza o SQLite.
+    Itens com status de erro são sempre ignorados; se `apenas_solicitados=True`, processa somente
+    itens com status 'Solicitado'.
     """
+    repo.expirar_lotes_antigos(DIAS_EXPIRACAO_LOTE)
     lotes = [l for l in repo.listar_lotes_resumo() if l["id"] == lote_id]
     if not lotes:
         raise ValueError(f"Lote #{lote_id} não encontrado no banco.")
     lote = lotes[0]
 
-    itens = repo.obter_itens_lote(lote_id)
+    try:
+        dt_lote = datetime.strptime(str(lote["criado_em"])[:10], "%Y-%m-%d").date()
+        dias_lote = (datetime.now().date() - dt_lote).days
+    except ValueError:
+        dias_lote = 0
+
+    if dias_lote >= DIAS_EXPIRACAO_LOTE:
+        raise ValueError(
+            f"Lote #{lote_id} possui {dias_lote} dia(s) e excedeu o prazo máximo de "
+            f"{DIAS_EXPIRACAO_LOTE} dias para consulta."
+        )
+    lote_com_7_dias = dias_lote == 7
+
+    itens_brutos = repo.obter_itens_lote(lote_id)
+    itens: list[dict[str, Any]] = []
+    pulados_erro = 0
+    pulados_filtro = 0
+    for item in itens_brutos:
+        status_norm = str(item.get("status") or "").strip().lower()
+        if status_norm.startswith("erro"):
+            pulados_erro += 1
+            continue
+        if apenas_solicitados and status_norm != "solicitado":
+            pulados_filtro += 1
+            continue
+        itens.append(item)
+
+    if not itens:
+        if pulados_erro == len(itens_brutos):
+            raise ValueError(
+                f"Lote #{lote_id} possui apenas itens com erro; consulta não permitida."
+            )
+        raise ValueError(
+            f"Nenhum item elegível para consulta no Lote #{lote_id} com o filtro atual."
+        )
+
+    if pulados_erro:
+        _notificar(status_cb, f"Pulando {pulados_erro} item(ns) com status de erro no Lote #{lote_id}.")
+    if pulados_filtro:
+        _notificar(
+            status_cb,
+            f"Filtro 'apenas Solicitados' ativo: {pulados_filtro} item(ns) ignorado(s).",
+        )
+
     grupos_por_cnpj: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in itens:
         grupos_por_cnpj[item["cnpj_digitos"]].append(item)
 
-    total_grupos = len(grupos_por_cnpj)
+    grupos_lista = list(grupos_por_cnpj.items())
+    total_grupos = len(grupos_lista)
     baixados_agora = 0
     atualizados = 0
 
     com_ok = _inicializar_com_thread()
-    playwright_mgr = browser = context = page = None
-    try:
-        playwright_mgr, browser, context, page = _conectar_sessao_autenticada(
-            lote["certificado"],
-            cancelar_event,
-            status_cb,
-            ao_iniciar_login=ao_iniciar_login,
-            ao_finalizar_login=ao_finalizar_login,
-        )
+    indice_atual = 0
+    tentativas_govbr = 0
 
-        for idx, (cnpj_digitos, itens_cnpj) in enumerate(grupos_por_cnpj.items(), start=1):
+    try:
+        while indice_atual < total_grupos:
             if cancelar_event.is_set():
                 _notificar(status_cb, "Consulta cancelada pelo usuário.")
                 break
 
-            cnpj_fmt = itens_cnpj[0]["cnpj_formatado"]
-            if progresso_cb:
-                progresso_cb(idx - 1, total_grupos, f"Consultando {cnpj_fmt} ({idx}/{total_grupos})")
+            playwright_mgr = browser = context = page = None
+            reiniciar_por_govbr = False
 
             try:
-                _notificar(status_cb, f"[{idx}/{total_grupos}] Trocando perfil para {cnpj_fmt}...")
-                perfil = trocar_perfil_cnpj(page, cnpj=cnpj_digitos)
-                razao = perfil.get("razao_social") or itens_cnpj[0].get("razao_social") or ""
-                if razao:
-                    repo.upsert_empresa(cnpj_digitos, razao)
+                playwright_mgr, browser, context, page = _conectar_sessao_autenticada(
+                    lote["certificado"],
+                    cancelar_event,
+                    status_cb,
+                    ao_iniciar_login=ao_iniciar_login,
+                    ao_finalizar_login=ao_finalizar_login,
+                )
 
-                nome_pasta = gerar_nome_pasta_empresa(razao, cnpj_digitos)
-                pasta_empresa = Path(pasta_destino) / nome_pasta
+                while indice_atual < total_grupos:
+                    if cancelar_event.is_set():
+                        _notificar(status_cb, "Consulta cancelada pelo usuário.")
+                        indice_atual = total_grupos
+                        break
 
-                abrir_pagina_consulta(page)
-                tem_tabela = executar_consulta_todas_solicitacoes(page)
-                if not tem_tabela:
-                    for it in itens_cnpj:
+                    cnpj_digitos, itens_cnpj = grupos_lista[indice_atual]
+                    idx = indice_atual + 1
+                    cnpj_fmt = itens_cnpj[0]["cnpj_formatado"]
+                    if progresso_cb:
+                        progresso_cb(idx - 1, total_grupos, f"Consultando {cnpj_fmt} ({idx}/{total_grupos})")
+
+                    try:
+                        verificar_govbr_indisponivel(page)
+                        _notificar(status_cb, f"[{idx}/{total_grupos}] Trocando perfil para {cnpj_fmt}...")
+                        perfil = trocar_perfil_cnpj(page, cnpj=cnpj_digitos)
+                        verificar_govbr_indisponivel(page)
+                        razao = perfil.get("razao_social") or itens_cnpj[0].get("razao_social") or ""
+                        if razao:
+                            repo.upsert_empresa(cnpj_digitos, razao)
+
+                        nome_pasta = gerar_nome_pasta_empresa(razao, cnpj_digitos)
+                        pasta_empresa = Path(pasta_destino) / nome_pasta
+
+                        abrir_pagina_consulta(page)
+                        verificar_govbr_indisponivel(page)
+                        tem_tabela = executar_consulta_todas_solicitacoes(page)
+                        verificar_govbr_indisponivel(page)
+
+                        if not tem_tabela:
+                            for it in itens_cnpj:
+                                repo.atualizar_item_download(
+                                    item_id=it["id"],
+                                    status="Sem registros",
+                                    detalhe_status="Nenhuma solicitação retornada na tabela Consulta.",
+                                )
+                                atualizados += 1
+                        else:
+                            resultados = consultar_e_baixar_itens_lote(
+                                page=page,
+                                itens_lote=itens_cnpj,
+                                pasta_empresa=pasta_empresa,
+                                lote_com_7_dias=lote_com_7_dias,
+                            )
+                            verificar_govbr_indisponivel(page)
+                            for res in resultados:
+                                if res.get("numero_solicitacao"):
+                                    repo.atualizar_item_solicitacao(
+                                        item_id=res["item_id"],
+                                        status=res["status"],
+                                        numero_solicitacao=res["numero_solicitacao"],
+                                        detalhe_status=res["detalhe_status"],
+                                        razao_social=razao,
+                                    )
+                                repo.atualizar_item_download(
+                                    item_id=res["item_id"],
+                                    status=res["status"],
+                                    detalhe_status=res["detalhe_status"],
+                                    arquivo_baixado=res.get("arquivo_baixado") or "",
+                                )
+                                atualizados += 1
+                                if res["status"] == "Baixado" and "já baixado" not in res["detalhe_status"].lower():
+                                    baixados_agora += 1
+
+                            _notificar(status_cb, f"[{idx}/{total_grupos}] {cnpj_fmt} consultado.")
+
+                        tentativas_govbr = 0
+                        indice_atual += 1
+                        if progresso_cb:
+                            progresso_cb(idx, total_grupos, f"Concluído {idx}/{total_grupos}")
+                    except GovBrIndisponivelError:
+                        raise
+                    except Exception as exc:
+                        verificar_govbr_indisponivel(page)
+                        for it in itens_cnpj:
+                            repo.atualizar_item_download(
+                                item_id=it["id"],
+                                status="Erro na consulta",
+                                detalhe_status=str(exc),
+                            )
+                        _notificar(status_cb, f"[{idx}/{total_grupos}] Erro ao consultar {cnpj_fmt}: {exc}")
+                        indice_atual += 1
+                        if progresso_cb:
+                            progresso_cb(idx, total_grupos, f"Concluído {idx}/{total_grupos}")
+            except GovBrIndisponivelError as exc:
+                tentativas_govbr += 1
+                _, itens_parados = grupos_lista[indice_atual]
+                cnpj_parado = itens_parados[0]["cnpj_formatado"]
+                if tentativas_govbr >= MAX_TENTATIVAS_GOVBR:
+                    for it in itens_parados:
                         repo.atualizar_item_download(
                             item_id=it["id"],
-                            status="Sem registros",
-                            detalhe_status="Nenhuma solicitação retornada na tabela Consulta.",
+                            status="Erro na consulta",
+                            detalhe_status=f"{exc} (limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido)",
                         )
-                        atualizados += 1
-                    continue
-
-                resultados = consultar_e_baixar_itens_lote(
-                    page=page,
-                    itens_lote=itens_cnpj,
-                    pasta_empresa=pasta_empresa,
+                    _notificar(
+                        status_cb,
+                        f"[GOV.BR INDISPONÍVEL] Limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido em {cnpj_parado}. Execução finalizada.",
+                    )
+                    raise GovBrIndisponivelError(
+                        f"eSocial está indisponível após {MAX_TENTATIVAS_GOVBR} tentativas."
+                    ) from exc
+                reiniciar_por_govbr = True
+                _notificar(
+                    status_cb,
+                    f"[GOV.BR INDISPONÍVEL] {exc} Encerrando navegador e retomando a partir de "
+                    f"{cnpj_parado} (tentativa {tentativas_govbr}/{MAX_TENTATIVAS_GOVBR})...",
                 )
-                for res in resultados:
-                    if res.get("numero_solicitacao"):
-                        repo.atualizar_item_solicitacao(
-                            item_id=res["item_id"],
-                            status=res["status"],
-                            numero_solicitacao=res["numero_solicitacao"],
-                            detalhe_status=res["detalhe_status"],
-                            razao_social=razao,
-                        )
-                    repo.atualizar_item_download(
-                        item_id=res["item_id"],
-                        status=res["status"],
-                        detalhe_status=res["detalhe_status"],
-                        arquivo_baixado=res.get("arquivo_baixado") or "",
-                    )
-                    atualizados += 1
-                    if res["status"] == "Baixado" and "já baixado" not in res["detalhe_status"].lower():
-                        baixados_agora += 1
+            finally:
+                _encerrar_sessao_e_navegador(
+                    playwright_mgr, browser, context, page, status_cb=status_cb
+                )
 
-                _notificar(status_cb, f"[{idx}/{total_grupos}] {cnpj_fmt} consultado.")
-            except Exception as exc:
-                for it in itens_cnpj:
-                    repo.atualizar_item_download(
-                        item_id=it["id"],
-                        status="Erro na consulta",
-                        detalhe_status=str(exc),
-                    )
-                _notificar(status_cb, f"[{idx}/{total_grupos}] Erro ao consultar {cnpj_fmt}: {exc}")
-
-            if progresso_cb:
-                progresso_cb(idx, total_grupos, f"Concluído {idx}/{total_grupos}")
+            if reiniciar_por_govbr and not cancelar_event.is_set():
+                cancelar_event.wait(ESPERA_RECONEXAO_GOVBR_S)
 
         repo.marcar_consulta_lote(lote_id, pasta_destino=str(pasta_destino))
     finally:
-        _encerrar_sessao_e_navegador(playwright_mgr, browser, context, page, status_cb=status_cb)
         _finalizar_com_thread(com_ok)
 
     return {"baixados": baixados_agora, "atualizados": atualizados}

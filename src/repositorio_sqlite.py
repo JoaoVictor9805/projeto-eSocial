@@ -7,6 +7,8 @@ from typing import Any, Iterator
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DB_PADRAO = ROOT_DIR / "data" / "esocial.db"
+LIMITE_PEDIDOS_DIA_POR_CNPJ = 100
+DIAS_EXPIRACAO_LOTE = 8
 
 
 def _agora_iso() -> str:
@@ -308,3 +310,56 @@ class RepositorioESocial:
                 (lote_id,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def contar_pedidos_hoje_por_cnpj(self, cnpjs: list[str] | None = None) -> dict[str, int]:
+        """Conta quantos pedidos válidos (não-Erro/não-Cancelado) foram registrados hoje por CNPJ."""
+        hoje = datetime.now().strftime("%Y-%m-%d")
+        with self._conectar() as conn:
+            rows = conn.execute(
+                """
+                SELECT i.cnpj_digitos, COUNT(i.id) AS total
+                FROM lote_itens i
+                JOIN lotes l ON l.id = i.lote_id
+                WHERE substr(l.criado_em, 1, 10) = ?
+                  AND i.status NOT LIKE 'Erro%'
+                  AND i.status <> 'Cancelado'
+                GROUP BY i.cnpj_digitos
+                """,
+                (hoje,),
+            ).fetchall()
+        contagem = {r["cnpj_digitos"]: int(r["total"]) for r in rows}
+        if cnpjs is not None:
+            return {c: contagem.get(c, 0) for c in cnpjs}
+        return contagem
+
+    def expirar_lotes_antigos(self, dias_limite: int = DIAS_EXPIRACAO_LOTE) -> int:
+        """Marca como 'Indisponível' itens pendentes/solicitados de lotes com `dias_limite` ou mais dias."""
+        hoje = datetime.now().date()
+        agora = _agora_iso()
+        lotes_expirados: list[int] = []
+        with self._conectar() as conn:
+            rows = conn.execute("SELECT id, criado_em FROM lotes").fetchall()
+            for row in rows:
+                try:
+                    dt_lote = datetime.strptime(str(row["criado_em"])[:10], "%Y-%m-%d").date()
+                except ValueError:
+                    continue
+                if (hoje - dt_lote).days >= dias_limite:
+                    lotes_expirados.append(int(row["id"]))
+
+            if not lotes_expirados:
+                return 0
+
+            placeholders = ",".join("?" for _ in lotes_expirados)
+            cur = conn.execute(
+                f"""
+                UPDATE lote_itens
+                SET status = 'Indisponível',
+                    detalhe_status = 'Prazo de download expirado (lote com 8+ dias).',
+                    atualizado_em = ?
+                WHERE lote_id IN ({placeholders})
+                  AND status IN ('Solicitado', 'Pendente', 'Não localizado')
+                """,
+                [agora, *lotes_expirados],
+            )
+            return cur.rowcount
