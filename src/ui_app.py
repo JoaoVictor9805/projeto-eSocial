@@ -8,6 +8,7 @@ from typing import Any
 
 import customtkinter as ctk
 
+from src.importacao_planilha import importar_empresas_planilha
 from src.login_govbr import CERTIFICADO_PADRAO
 from src.orquestrador import executar_consulta_lote_downloads, executar_lote_solicitacoes
 from src.perfil_esocial import normalizar_cnpj
@@ -16,6 +17,7 @@ from src.solicitacao_eventos import _separar_hora_minuto, _validar_data_br
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PASTA_DOWNLOADS_PADRAO = ROOT_DIR / "downloads"
+EMPRESAS_POR_PAGINA = 20
 
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
@@ -96,6 +98,12 @@ class AppESocial(ctk.CTk):
         self._cfg_campos_linha: dict[str, dict[str, ctk.CTkEntry]] = {}
         self._cfg_rascunho_linhas: dict[str, dict[str, str]] = {}
         self._cfg_selecionados_temp: set[str] = set()
+        self._pagina_atual: int = 1
+        self._empresas_filtradas_atual: list[dict[str, Any]] = []
+        self._busca_after_id: str | None = None
+        self._feedback_after_ids: dict[str, str] = {}
+        self._lote_selecionado_id: int | None = None
+        self._dl_cards_lotes: dict[int, tuple[ctk.CTkFrame, ctk.CTkButton]] = {}
 
         self._montar_ui()
         self._recarregar_lista_empresas()
@@ -217,7 +225,7 @@ class AppESocial(ctk.CTk):
 
     def _construir_sol_config_conteudo(self, v: ctk.CTkFrame) -> None:
         frame_periodo = ctk.CTkFrame(v)
-        frame_periodo.pack(fill="x", padx=10, pady=(10, 14))
+        frame_periodo.pack(fill="x", padx=10, pady=(8, 8))
 
         ctk.CTkLabel(
             frame_periodo,
@@ -258,12 +266,20 @@ class AppESocial(ctk.CTk):
         ).pack(side="right")
 
         frame_add = ctk.CTkFrame(v, fg_color="transparent")
-        frame_add.pack(fill="x", padx=10, pady=(10, 8))
+        frame_add.pack(fill="x", padx=10, pady=(4, 6))
 
         ctk.CTkLabel(frame_add, text="Adicionar CNPJ avulso:").pack(side="left")
         self.ent_novo_cnpj = ctk.CTkEntry(frame_add, width=180, placeholder_text="00.000.000/0000-00")
         self.ent_novo_cnpj.pack(side="left", padx=8)
         ctk.CTkButton(frame_add, text="+ Adicionar", width=105, command=self._adicionar_cnpj).pack(side="left")
+        ctk.CTkButton(
+            frame_add,
+            text="Importar Planilha (.xlsx)",
+            width=165,
+            fg_color="#1b5e20",
+            hover_color="#144a18",
+            command=self._importar_planilha_xlsx,
+        ).pack(side="left", padx=(8, 0))
 
         ctk.CTkButton(
             frame_add,
@@ -287,27 +303,143 @@ class AppESocial(ctk.CTk):
             command=self._alternar_todos,
         ).pack(side="right", padx=(0, 12))
 
-        self.scroll_empresas = ctk.CTkScrollableFrame(v, label_text="Empresas cadastradas (SQLite)")
-        self.scroll_empresas.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        card_empresas = ctk.CTkFrame(v, corner_radius=6)
+        card_empresas.pack(fill="both", expand=True, padx=10, pady=(4, 8))
+
+        header_empresas = ctk.CTkFrame(card_empresas, fg_color="transparent")
+        header_empresas.pack(side="top", fill="x", padx=10, pady=(6, 4))
+
+        ctk.CTkLabel(
+            header_empresas,
+            text="Empresas cadastradas (SQLite)",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        ).pack(side="left")
+
+        self.ent_busca_empresa = ctk.CTkEntry(
+            header_empresas,
+            width=260,
+            height=28,
+            placeholder_text="Pesquisar por CNPJ ou nome...",
+        )
+        self.ent_busca_empresa.pack(side="right")
+        self.ent_busca_empresa.bind("<KeyRelease>", self._ao_digitar_busca)
+
+        rodape_pag = ctk.CTkFrame(card_empresas, fg_color="transparent")
+        rodape_pag.pack(side="bottom", fill="x", padx=10, pady=(2, 6))
+
+        bloco_pag = ctk.CTkFrame(rodape_pag, fg_color="transparent")
+        bloco_pag.pack(side="right")
+
+        self.lbl_paginacao = ctk.CTkLabel(
+            bloco_pag,
+            text="Página 1/1 (0 empresas)",
+            font=ctk.CTkFont(size=12),
+            text_color=("gray30", "gray75"),
+        )
+        self.lbl_paginacao.pack(side="left", padx=(0, 10))
+
+        self.btn_pag_ant = ctk.CTkButton(
+            bloco_pag,
+            text="<",
+            width=34,
+            height=26,
+            fg_color="#5a6268",
+            hover_color="#495057",
+            command=self._pagina_anterior,
+        )
+        self.btn_pag_ant.pack(side="left", padx=(0, 4))
+
+        self.btn_pag_prox = ctk.CTkButton(
+            bloco_pag,
+            text=">",
+            width=34,
+            height=26,
+            fg_color="#5a6268",
+            hover_color="#495057",
+            command=self._proxima_pagina,
+        )
+        self.btn_pag_prox.pack(side="left")
+
+        self.scroll_empresas = ctk.CTkScrollableFrame(card_empresas, fg_color="transparent", height=120)
+        self.scroll_empresas.pack(fill="both", expand=True, padx=4, pady=(0, 2))
 
     def _preservar_rascunho_empresas(self) -> None:
-        self._cfg_selecionados_temp = {c for c, v in self._cfg_vars_check.items() if v.get()}
-        self._cfg_rascunho_linhas = {
-            c: {k: ent.get().strip() for k, ent in campos.items()}
-            for c, campos in self._cfg_campos_linha.items()
-        }
+        for c, v in self._cfg_vars_check.items():
+            if v.get():
+                self._cfg_selecionados_temp.add(c)
+            else:
+                self._cfg_selecionados_temp.discard(c)
+        for c, campos in self._cfg_campos_linha.items():
+            self._cfg_rascunho_linhas[c] = {k: ent.get().strip() for k, ent in campos.items()}
+
+    def _ao_digitar_busca(self, _event: Any = None) -> None:
+        if self._busca_after_id is not None:
+            self.after_cancel(self._busca_after_id)
+        self._busca_after_id = self.after(150, self._aplicar_busca_empresas)
+
+    def _aplicar_busca_empresas(self) -> None:
+        self._busca_after_id = None
+        self._pagina_atual = 1
+        self._preservar_rascunho_empresas()
+        self._recarregar_lista_empresas()
+
+    def _pagina_anterior(self) -> None:
+        if self._pagina_atual > 1:
+            self._preservar_rascunho_empresas()
+            self._pagina_atual -= 1
+            self._recarregar_lista_empresas()
+
+    def _proxima_pagina(self) -> None:
+        total_itens = len(self._empresas_filtradas_atual)
+        total_paginas = max(1, (total_itens + EMPRESAS_POR_PAGINA - 1) // EMPRESAS_POR_PAGINA)
+        if self._pagina_atual < total_paginas:
+            self._preservar_rascunho_empresas()
+            self._pagina_atual += 1
+            self._recarregar_lista_empresas()
 
     def _atualizar_lista_empresas_manual(self) -> None:
         self._preservar_rascunho_empresas()
         self._recarregar_lista_empresas()
 
+    @staticmethod
+    def _filtrar_empresas(empresas: list[dict[str, Any]], termo: str) -> list[dict[str, Any]]:
+        termo_limpo = termo.strip().lower()
+        if not termo_limpo:
+            return empresas
+        termo_digitos = "".join(ch for ch in termo_limpo if ch.isdigit())
+        filtradas = []
+        for emp in empresas:
+            razao = (emp.get("razao_social") or "").lower()
+            cnpj_fmt = (emp.get("cnpj_formatado") or "").lower()
+            cnpj_dig = emp.get("cnpj_digitos") or ""
+            if termo_limpo in razao or termo_limpo in cnpj_fmt:
+                filtradas.append(emp)
+            elif termo_digitos and termo_digitos in cnpj_dig:
+                filtradas.append(emp)
+        return filtradas
+
     def _recarregar_lista_empresas(self) -> None:
         for widget in self.scroll_empresas.winfo_children():
             widget.destroy()
         self._cfg_campos_linha.clear()
+        self._cfg_vars_check.clear()
 
-        empresas = self.repo.listar_empresas()
-        if not empresas:
+        todas_empresas = self.repo.listar_empresas()
+        termo_busca = self.ent_busca_empresa.get() if hasattr(self, "ent_busca_empresa") else ""
+        empresas = self._filtrar_empresas(todas_empresas, termo_busca)
+        self._empresas_filtradas_atual = empresas
+
+        total_itens = len(empresas)
+        total_paginas = max(1, (total_itens + EMPRESAS_POR_PAGINA - 1) // EMPRESAS_POR_PAGINA)
+        self._pagina_atual = max(1, min(self._pagina_atual, total_paginas))
+
+        self.lbl_paginacao.configure(
+            text=f"Página {self._pagina_atual}/{total_paginas} ({total_itens} empresa(s))"
+        )
+        self.btn_pag_ant.configure(state="normal" if self._pagina_atual > 1 else "disabled")
+        self.btn_pag_prox.configure(state="normal" if self._pagina_atual < total_paginas else "disabled")
+
+        if not todas_empresas:
             ctk.CTkLabel(
                 self.scroll_empresas,
                 text="Nenhum CNPJ cadastrado ainda. Adicione um CNPJ acima para começar.",
@@ -315,16 +447,25 @@ class AppESocial(ctk.CTk):
             ).pack(pady=24)
             return
 
+        if not empresas:
+            ctk.CTkLabel(
+                self.scroll_empresas,
+                text="Nenhuma empresa encontrada para a pesquisa informada.",
+                text_color="#888888",
+            ).pack(pady=24)
+            return
+
+        inicio = (self._pagina_atual - 1) * EMPRESAS_POR_PAGINA
+        pagina_empresas = empresas[inicio : inicio + EMPRESAS_POR_PAGINA]
+
         padrao_dt_ini = self.ent_cfg_dt_ini.get().strip() or self.periodo_padrao["data_inicio"]
         padrao_dt_fim = self.ent_cfg_dt_fim.get().strip() or self.periodo_padrao["data_fim"]
         padrao_h_ini = self.ent_cfg_h_ini.get().strip() or (self.periodo_padrao.get("hora_inicio") or "00:00")
         padrao_h_fim = self.ent_cfg_h_fim.get().strip() or (self.periodo_padrao.get("hora_fim") or "23:50")
 
-        for emp in empresas:
+        for emp in pagina_empresas:
             cnpj_dig = emp["cnpj_digitos"]
-            marcado = cnpj_dig in self._cfg_selecionados_temp or (
-                cnpj_dig in self._cfg_vars_check and self._cfg_vars_check[cnpj_dig].get()
-            )
+            marcado = cnpj_dig in self._cfg_selecionados_temp
             var = ctk.BooleanVar(value=marcado)
             self._cfg_vars_check[cnpj_dig] = var
 
@@ -389,6 +530,7 @@ class AppESocial(ctk.CTk):
             self._exibir_feedback("sol", f"Período Padrão inválido: {exc}", "erro")
             return
 
+        self._cfg_rascunho_linhas.clear()
         for campos in self._cfg_campos_linha.values():
             for chave, valor in (
                 ("data_inicio", padrao["data_inicio"]),
@@ -409,11 +551,7 @@ class AppESocial(ctk.CTk):
             return
 
         # Preserva marcações e edições já feitas nas linhas antes de recarregar
-        self._cfg_selecionados_temp = {c for c, v in self._cfg_vars_check.items() if v.get()}
-        self._cfg_rascunho_linhas = {
-            c: {k: ent.get().strip() for k, ent in campos.items()}
-            for c, campos in self._cfg_campos_linha.items()
-        }
+        self._preservar_rascunho_empresas()
 
         self.repo.upsert_empresa(digitos)
         self._cfg_selecionados_temp.add(digitos)
@@ -421,10 +559,46 @@ class AppESocial(ctk.CTk):
         self._recarregar_lista_empresas()
         self._exibir_feedback("sol", f"CNPJ {cnpj_fmt} adicionado à lista.", "sucesso")
 
+    def _importar_planilha_xlsx(self) -> None:
+        caminho = filedialog.askopenfilename(
+            title="Selecionar planilha de empresas (.xlsx)",
+            filetypes=[("Planilhas Excel", "*.xlsx"), ("Todos os arquivos", "*.*")],
+        )
+        if not caminho:
+            return
+
+        self._preservar_rascunho_empresas()
+        try:
+            total, ignoradas = importar_empresas_planilha(caminho, self.repo)
+        except Exception as exc:
+            self._exibir_feedback("sol", f"Erro ao ler planilha: {exc}", "erro")
+            return
+
+        if total == 0:
+            msg = "Nenhuma empresa com CNPJ válido encontrada na planilha."
+            if ignoradas:
+                msg += f" ({ignoradas} linha(s) ignorada(s))."
+            self._exibir_feedback("sol", msg, "erro")
+            return
+
+        self._recarregar_lista_empresas()
+
+        msg = f"Planilha importada: {total} empresa(s) salva(s) na lista."
+        if ignoradas:
+            msg += f" ({ignoradas} linha(s) ignorada(s) por CNPJ inválido)."
+        self._exibir_feedback("sol", msg, "sucesso")
+        self._logar(msg)
+
     def _alternar_todos(self) -> None:
         marcar = self.var_todos.get()
-        for var in self._cfg_vars_check.values():
-            var.set(marcar)
+        for emp in self._empresas_filtradas_atual:
+            cnpj_dig = emp["cnpj_digitos"]
+            if marcar:
+                self._cfg_selecionados_temp.add(cnpj_dig)
+            else:
+                self._cfg_selecionados_temp.discard(cnpj_dig)
+            if cnpj_dig in self._cfg_vars_check:
+                self._cfg_vars_check[cnpj_dig].set(marcar)
 
     def _coletar_selecionados_validados(self) -> dict[str, dict[str, Any]] | None:
         try:
@@ -438,21 +612,28 @@ class AppESocial(ctk.CTk):
             self._exibir_feedback("sol", f"Período Padrão inválido: {exc}", "erro")
             return None
 
-        empresas_map = {e["cnpj_digitos"]: e for e in self.repo.listar_empresas()}
+        self._preservar_rascunho_empresas()
+        empresas_lista = self.repo.listar_empresas()
         selecionados: dict[str, dict[str, Any]] = {}
 
-        for cnpj_dig, var in self._cfg_vars_check.items():
-            if not var.get():
+        for emp in empresas_lista:
+            cnpj_dig = emp["cnpj_digitos"]
+            if cnpj_dig not in self._cfg_selecionados_temp:
                 continue
-            emp = empresas_map.get(cnpj_dig, {"cnpj_formatado": cnpj_dig, "razao_social": ""})
             campos = self._cfg_campos_linha.get(cnpj_dig)
-            if campos:
+            rascunho = self._cfg_rascunho_linhas.get(cnpj_dig)
+            if campos or rascunho:
+                origem = (
+                    {k: ent.get() for k, ent in campos.items()}
+                    if campos
+                    else rascunho
+                )
                 try:
                     periodo_linha = _validar_config_periodo(
-                        campos["data_inicio"].get(),
-                        campos["data_fim"].get(),
-                        campos["hora_inicio"].get(),
-                        campos["hora_fim"].get(),
+                        origem.get("data_inicio", periodo_padrao["data_inicio"]),
+                        origem.get("data_fim", periodo_padrao["data_fim"]),
+                        origem.get("hora_inicio", periodo_padrao.get("hora_inicio") or "00:00"),
+                        origem.get("hora_fim", periodo_padrao.get("hora_fim") or "23:50"),
                     )
                 except ValueError as exc:
                     self._exibir_feedback(
@@ -536,14 +717,14 @@ class AppESocial(ctk.CTk):
         bloco_dl_btns = ctk.CTkFrame(linha_dl_sup, fg_color="transparent")
         bloco_dl_btns.pack(side="right", anchor="s")
 
-        self.btn_atualizar_dl = ctk.CTkButton(
+        self.btn_executar_dl = ctk.CTkButton(
             bloco_dl_btns,
-            text="Atualizar Lista",
+            text="▶ Executar Consultas",
             height=34,
-            width=130,
-            command=self._recarregar_cards_downloads,
+            font=ctk.CTkFont(size=13),
+            command=self._executar_consulta_selecionada,
         )
-        self.btn_atualizar_dl.pack(side="left", padx=(0, 8))
+        self.btn_executar_dl.pack(side="left", padx=(0, 8))
 
         self.btn_cancelar_dl = ctk.CTkButton(
             bloco_dl_btns,
@@ -574,6 +755,14 @@ class AppESocial(ctk.CTk):
         )
         self.seg_dl_visao.set("Lotes Registrados")
         self.seg_dl_visao.pack(side="left")
+
+        ctk.CTkButton(
+            barra_visao,
+            text="Atualizar Lista",
+            width=115,
+            height=28,
+            command=self._recarregar_cards_downloads,
+        ).pack(side="right")
 
         self.scroll_lotes = ctk.CTkScrollableFrame(frame_lotes_card)
         self.scroll_lotes.pack(fill="both", expand=True, padx=12, pady=(0, 10))
@@ -622,8 +811,13 @@ class AppESocial(ctk.CTk):
     def _recarregar_cards_downloads(self) -> None:
         for widget in self.scroll_lotes.winfo_children():
             widget.destroy()
+        self._dl_cards_lotes.clear()
 
         lotes = self.repo.listar_lotes_resumo()
+        ids_validos = {l["id"] for l in lotes}
+        if self._lote_selecionado_id not in ids_validos:
+            self._lote_selecionado_id = None
+
         if not lotes:
             ctk.CTkLabel(
                 self.scroll_lotes,
@@ -633,13 +827,14 @@ class AppESocial(ctk.CTk):
             return
 
         for lote in lotes:
+            lid = lote["id"]
             card = ctk.CTkFrame(self.scroll_lotes)
             card.pack(fill="x", padx=4, pady=5)
 
             esq = ctk.CTkFrame(card, fg_color="transparent")
             esq.pack(side="left", fill="both", expand=True, padx=12, pady=8)
 
-            titulo = f"Lote #{lote['id']}  |  {lote['criado_em']}  |  {lote['total_itens']} empresa(s)"
+            titulo = f"Lote #{lid}  |  {lote['criado_em']}  |  {lote['total_itens']} empresa(s)"
             ctk.CTkLabel(esq, text=titulo, font=ctk.CTkFont(size=13, weight="bold"), anchor="w").pack(
                 fill="x"
             )
@@ -654,14 +849,13 @@ class AppESocial(ctk.CTk):
             dir_btns = ctk.CTkFrame(card, fg_color="transparent")
             dir_btns.pack(side="right", padx=12, pady=8)
 
-            estado_btn = "disabled" if self.em_execucao else "normal"
-            ctk.CTkButton(
+            btn_sel = ctk.CTkButton(
                 dir_btns,
-                text="Realizar Consulta",
+                text="Selecionar",
                 width=140,
-                state=estado_btn,
-                command=lambda lid=lote["id"]: self._iniciar_consulta_lote(lid),
-            ).pack(pady=(0, 4))
+                command=lambda lote_id=lid: self._selecionar_lote(lote_id),
+            )
+            btn_sel.pack(pady=(0, 4))
             ctk.CTkButton(
                 dir_btns,
                 text="Ver Relatório",
@@ -669,6 +863,45 @@ class AppESocial(ctk.CTk):
                 fg_color="#495057",
                 command=lambda l=lote: self._abrir_relatorio_lote(l),
             ).pack()
+
+            self._dl_cards_lotes[lid] = (card, btn_sel)
+
+        self._atualizar_destaque_lotes()
+
+    def _selecionar_lote(self, lote_id: int) -> None:
+        self._lote_selecionado_id = None if self._lote_selecionado_id == lote_id else lote_id
+        self._atualizar_destaque_lotes()
+
+    def _atualizar_destaque_lotes(self) -> None:
+        cor_padrao = ctk.ThemeManager.theme["CTkButton"]["fg_color"]
+        hover_padrao = ctk.ThemeManager.theme["CTkButton"]["hover_color"]
+        for lid, (card, btn_sel) in self._dl_cards_lotes.items():
+            selecionado = lid == self._lote_selecionado_id
+            if selecionado:
+                card.configure(border_width=2, border_color="#3b8ed0", fg_color=("gray82", "#1a2636"))
+                btn_sel.configure(
+                    text="Selecionado ✓",
+                    fg_color="#144870",
+                    hover_color="#0f3757",
+                )
+            else:
+                card.configure(
+                    border_width=0,
+                    fg_color=ctk.ThemeManager.theme["CTkFrame"]["fg_color"],
+                )
+                btn_sel.configure(
+                    text="Selecionar",
+                    fg_color=cor_padrao,
+                    hover_color=hover_padrao,
+                )
+
+    def _executar_consulta_selecionada(self) -> None:
+        if self._lote_selecionado_id is None:
+            self._exibir_feedback(
+                "dl", "Selecione um lote na lista antes de executar a consulta.", "erro"
+            )
+            return
+        self._iniciar_consulta_lote(self._lote_selecionado_id)
 
     def _abrir_relatorio_lote(self, lote: dict[str, Any]) -> None:
         self.lbl_rel_titulo.configure(text=f"Relatório do Lote #{lote['id']}")
@@ -745,7 +978,7 @@ class AppESocial(ctk.CTk):
         self.em_execucao = rodando
         self.btn_executar_sol.configure(state="disabled" if rodando else "normal")
         self.btn_cancelar_sol.configure(state="normal" if rodando else "disabled")
-        self.btn_atualizar_dl.configure(state="disabled" if rodando else "normal")
+        self.btn_executar_dl.configure(state="disabled" if rodando else "normal")
         self.btn_cancelar_dl.configure(state="normal" if rodando else "disabled")
         if not rodando:
             self._cfg_selecionados_temp = {c for c, v in self._cfg_vars_check.items() if v.get()}
@@ -757,6 +990,9 @@ class AppESocial(ctk.CTk):
         self._recarregar_cards_downloads()
 
     def _exibir_feedback(self, aba: str, mensagem: str, tipo: str = "neutro") -> None:
+        if aba in self._feedback_after_ids:
+            self.after_cancel(self._feedback_after_ids.pop(aba))
+
         alvo = self.lbl_feedback_sol if aba == "sol" else self.lbl_feedback_dl
         if not mensagem:
             alvo.configure(text="")
@@ -771,6 +1007,10 @@ class AppESocial(ctk.CTk):
         alvo.configure(text=mensagem, text_color=cor)
         if not alvo.winfo_ismapped():
             alvo.pack(fill="x", pady=(6, 0))
+
+        self._feedback_after_ids[aba] = self.after(
+            5000, lambda a=aba: self._exibir_feedback(a, "")
+        )
 
     def _solicitar_cancelamento(self) -> None:
         self.cancelar_event.set()

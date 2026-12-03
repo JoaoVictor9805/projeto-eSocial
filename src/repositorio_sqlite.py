@@ -89,6 +89,29 @@ class RepositorioESocial:
                 """
             )
 
+    @staticmethod
+    def _executar_upsert_empresa(
+        conn: sqlite3.Connection,
+        digitos: str,
+        formatado: str,
+        razao: str,
+        agora: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO empresas (cnpj_digitos, cnpj_formatado, razao_social, ativo, criado_em, atualizado_em)
+            VALUES (?, ?, ?, 1, ?, ?)
+            ON CONFLICT(cnpj_digitos) DO UPDATE SET
+                razao_social = CASE
+                    WHEN excluded.razao_social <> '' THEN excluded.razao_social
+                    ELSE empresas.razao_social
+                END,
+                ativo = 1,
+                atualizado_em = excluded.atualizado_em
+            """,
+            (digitos, formatado, razao, agora, agora),
+        )
+
     def upsert_empresa(self, cnpj: str, razao_social: str = "") -> dict[str, Any]:
         """Insere uma empresa ou atualiza a razão social caso o CNPJ já exista."""
         digitos, formatado = _normalizar_cnpj_basico(cnpj)
@@ -96,25 +119,26 @@ class RepositorioESocial:
         agora = _agora_iso()
 
         with self._conectar() as conn:
-            conn.execute(
-                """
-                INSERT INTO empresas (cnpj_digitos, cnpj_formatado, razao_social, ativo, criado_em, atualizado_em)
-                VALUES (?, ?, ?, 1, ?, ?)
-                ON CONFLICT(cnpj_digitos) DO UPDATE SET
-                    razao_social = CASE
-                        WHEN excluded.razao_social <> '' THEN excluded.razao_social
-                        ELSE empresas.razao_social
-                    END,
-                    ativo = 1,
-                    atualizado_em = excluded.atualizado_em
-                """,
-                (digitos, formatado, razao, agora, agora),
-            )
+            self._executar_upsert_empresa(conn, digitos, formatado, razao, agora)
             row = conn.execute(
                 "SELECT * FROM empresas WHERE cnpj_digitos = ?",
                 (digitos,),
             ).fetchone()
         return dict(row)
+
+    def upsert_empresas_lote(self, registros: list[tuple[str, str]]) -> int:
+        """Insere ou atualiza várias empresas (cnpj, razao_social) em uma única transação."""
+        if not registros:
+            return 0
+        agora = _agora_iso()
+        total = 0
+        with self._conectar() as conn:
+            for cnpj, razao_social in registros:
+                digitos, formatado = _normalizar_cnpj_basico(cnpj)
+                razao = str(razao_social or "").strip()
+                self._executar_upsert_empresa(conn, digitos, formatado, razao, agora)
+                total += 1
+        return total
 
     def listar_empresas(self, apenas_ativas: bool = True) -> list[dict[str, Any]]:
         """Lista as empresas cadastradas ordenadas por razão social e CNPJ."""
