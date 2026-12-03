@@ -1,5 +1,7 @@
 import logging
 import re
+from typing import Callable
+from urllib.parse import urljoin
 
 from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
 
@@ -178,25 +180,42 @@ def abrir_submenu_download(
     page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
 
 
-def sair_portal_esocial(page: Page, timeout_ms: int = 10000) -> bool:
+def sair_portal_esocial(
+    page: Page,
+    timeout_ms: int = 10000,
+    status_cb: Callable[[str], None] | None = None,
+) -> bool:
     """
-    Executa o logout limpo do portal eSocial clicando em 'SAIR' (#sairAplicacao)
-    e confirmando no modal 'Deseja realmente sair?' antes de fechar o navegador.
+    Retorna para a tela inicial Home do portal eSocial, executa o logout clicando
+    em 'SAIR' (#sairAplicacao) e confirma no modal 'Deseja realmente sair?' (botão 'Sair').
     """
+    def _log(msg: str, nivel: str = "info") -> None:
+        getattr(logger, nivel)(msg)
+        if status_cb:
+            status_cb(msg)
+
     try:
         if page.is_closed():
+            _log("[SESSAO] Aba do portal já estava fechada ao tentar executar logout.", "warning")
             return False
 
-        btn_sair = page.locator(SEL_LINK_SAIR)
-        if btn_sair.count() == 0 or not btn_sair.first.is_visible():
-            return False
+        url_atual = page.url or ""
+        if "esocial.gov.br" in url_atual.lower() and "/portal/home/inicial" not in url_atual.lower():
+            url_home = urljoin(url_atual, "/portal/Home/Inicial")
+            _log(f"[SESSAO] Retornando para a tela inicial Home ({url_home}) antes de sair...")
+            page.goto(url_home, wait_until="domcontentloaded", timeout=timeout_ms)
 
-        logger.info("[SESSAO] Encerrando sessão no portal (SAIR)...")
-        btn_sair.first.click()
+        btn_sair = page.locator(f"{SEL_LINK_SAIR}:visible").first
+        btn_sair.wait_for(state="visible", timeout=timeout_ms)
 
-        dialog = page.get_by_role("dialog", name="Deseja realmente sair?")
+        _log("[SESSAO] Clicando em 'SAIR' (#sairAplicacao)...")
+        btn_sair.click()
+
+        dialog = page.get_by_role("dialog", name="Deseja realmente sair?").first
         dialog.wait_for(state="visible", timeout=timeout_ms)
-        dialog.get_by_role("button", name="Sair").click()
+
+        _log("[SESSAO] Confirmando modal 'Deseja realmente sair?' (botão 'Sair')...")
+        dialog.get_by_role("button", name="Sair").first.click()
 
         try:
             page.wait_for_function(
@@ -209,5 +228,5 @@ def sair_portal_esocial(page: Page, timeout_ms: int = 10000) -> bool:
         logger.info("[SESSAO] Sessão encerrada com sucesso no portal.")
         return True
     except Exception as exc:
-        logger.warning(f"[SESSAO] Não foi possível concluir o logout via botão SAIR: {exc}")
+        _log(f"[SESSAO] Não foi possível concluir o logout via botão SAIR: {exc}", "warning")
         return False

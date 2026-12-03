@@ -8,6 +8,7 @@ if not hasattr(sys, "coinit_flags"):
 warnings.filterwarnings("ignore", message=".*Apply externally defined coinit_flags.*")
 
 import ctypes
+from contextlib import contextmanager
 import logging
 import re
 import socket
@@ -17,6 +18,31 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
+
+
+def _ativar_dpi_per_monitor_processo() -> None:
+    """
+    Configura o processo como Per-Monitor DPI Aware v2 antes de importar o pyautogui
+    (que chama SetProcessDPIAware e travaria o processo em System DPI Aware, causando
+    divergência de coordenadas entre ImageGrab e GetSystemMetrics/SetCursorPos em múltiplos monitores).
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        pass
+
+
+_ativar_dpi_per_monitor_processo()
 
 from PIL import Image, ImageGrab
 import pyautogui
@@ -296,14 +322,46 @@ def obter_janela_chrome(timeout_segundos: int = 30):
     raise TimeoutError("Janela do Google Chrome não encontrada dentro do tempo limite.")
 
 
+@contextmanager
+def _contexto_dpi_per_monitor():
+    """
+    Garante temporariamente DPI Awareness Per-Monitor v2 na thread atual para alinhar
+    capturas ImageGrab(all_screens=True), GetSystemMetrics e SetCursorPos mesmo se o
+    processo já tiver sido iniciado em System DPI Aware.
+    """
+    if sys.platform != "win32":
+        yield
+        return
+
+    prev_ctx = None
+    user32 = None
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        prev_ctx = user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        prev_ctx = None
+
+    try:
+        yield
+    finally:
+        if prev_ctx and user32 is not None:
+            try:
+                user32.SetThreadDpiAwarenessContext(prev_ctx)
+            except Exception:
+                pass
+
+
 def clicar_robusto(pos_x: int, pos_y: int):
     """Move o mouse e dispara um clique físico completo e deliberado (mouseDown + mouseUp)."""
-    pyautogui.moveTo(pos_x, pos_y, duration=0.6)
-    time.sleep(0.25)
-    pyautogui.mouseDown()
-    time.sleep(0.2)
-    pyautogui.mouseUp()
-    time.sleep(0.2)
+    with _contexto_dpi_per_monitor():
+        pyautogui.moveTo(pos_x, pos_y, duration=0.6)
+        time.sleep(0.25)
+        pyautogui.mouseDown()
+        time.sleep(0.2)
+        pyautogui.mouseUp()
+        time.sleep(0.2)
 
 
 def _carregar_imagem_pil(caminho_imagem: Path) -> Image.Image:
@@ -375,9 +433,10 @@ def localizar_imagem(
         if tela is not None:
             haystack = tela
         else:
-            haystack = ImageGrab.grab(all_screens=True)
-            offset_x = int(ctypes.windll.user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
-            offset_y = int(ctypes.windll.user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+            with _contexto_dpi_per_monitor():
+                haystack = ImageGrab.grab(all_screens=True)
+                offset_x = int(ctypes.windll.user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+                offset_y = int(ctypes.windll.user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
     except Exception as e:
         logger.warning(f"[IMAGEM] Erro ao capturar screenshot da tela: {e}")
         return None
@@ -655,24 +714,6 @@ def clicar_botao_govbr_garantido(
     return False
 
 
-def rolar_pagina_para_baixo_total():
-    """
-    Posiciona o mouse no centro da tela e rola a página completamente para baixo,
-    garantindo que opções no rodapé (como 'Seu certificado digital') fiquem visíveis.
-    """
-    try:
-        largura, altura = pyautogui.size()
-        pyautogui.moveTo(largura // 2, altura // 2, duration=0.2)
-        time.sleep(0.2)
-        logger.info("[FASE 1 - SO] Realizando scroll para descer a página completamente...")
-        for _ in range(5):
-            pyautogui.scroll(-1000)
-            time.sleep(0.1)
-        time.sleep(0.5)
-    except Exception as e:
-        logger.warning(f"[FASE 1 - SO] Erro ao rolar a página para baixo: {e}")
-
-
 def _janela_chrome_ja_no_portal(palavras_titulo: tuple[str, ...] = PALAVRAS_TITULO_PORTAL_LOGADO) -> bool:
     """
     Verifica via UIA se a janela do Chrome já saiu da tela de autenticação do gov.br
@@ -715,7 +756,6 @@ def clicar_botao_certificado_garantido(
 ):
     """
     Aguarda e clica em 'Seu certificado digital' na tela do sso.acesso.gov.br.
-    Desce a tela toda antes de localizar e clicar na imagem do print.
     Se detectar captcha, levanta CaptchaDetectadoException imediatamente.
     """
     logger.info(f"[FASE 1 - SO] Preparando tela para 'Seu certificado digital' (timeout={timeout_segundos}s)...")
@@ -725,14 +765,9 @@ def clicar_botao_certificado_garantido(
         logger.info("[FASE 1 - SO] Navegador já redirecionado para o portal; pulando seleção na tela do gov.br.")
         return "JA_LOGADO"
 
-    rolar_pagina_para_baixo_total()
-
     fim = time.time() + timeout_segundos
-    tentativa = 0
 
     while time.time() < fim:
-        tentativa += 1
-
         if _janela_chrome_ja_no_portal():
             logger.info("[FASE 1 - SO] Navegador já redirecionado para o portal; encerrando busca no gov.br.")
             return "JA_LOGADO"
@@ -751,13 +786,6 @@ def clicar_botao_certificado_garantido(
             if detectar_presenca_captcha():
                 raise CaptchaDetectadoException("hCaptcha detectado logo após clicar em 'Seu certificado digital'.")
             return True
-
-        if tentativa % 5 == 0:
-            if _janela_chrome_ja_no_portal():
-                logger.info("[FASE 1 - SO] Navegador já redirecionado para o portal; encerrando scroll.")
-                return "JA_LOGADO"
-            logger.info(f"[FASE 1 - SO] Reforçando descida total da página (tentativa {tentativa})...")
-            rolar_pagina_para_baixo_total()
 
         time.sleep(0.8)
 
@@ -1087,7 +1115,7 @@ def autenticar_com_certificado(
     Executa toda a sequência do robô até selecionar e dar OK no certificado específico:
       1. Abre o Google Chrome real com perfil isolado e porta CDP (sem Playwright conectado).
       2. Foca a janela do Chrome, localiza e clica no botão 'Entrar com gov.br'.
-      3. Rola a tela e clica em 'Seu certificado digital' (tratando Captcha e 2FA).
+      3. Aguarda e clica em 'Seu certificado digital' (tratando Captcha e 2FA).
       4. Busca o certificado informado no modal nativo do Chrome e clica em 'OK'.
 
     Ao retornar sucesso=True, o navegador Chrome permanece aberto e pronto para

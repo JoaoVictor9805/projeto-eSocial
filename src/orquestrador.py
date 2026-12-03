@@ -54,11 +54,32 @@ def _finalizar_com_thread(inicializado: bool) -> None:
         pass
 
 
-def _encerrar_sessao_e_navegador(playwright_mgr, browser, context, page) -> None:
+def _encerrar_sessao_e_navegador(
+    playwright_mgr,
+    browser,
+    context,
+    page,
+    status_cb: CallbackStatus | None = None,
+) -> None:
     """Faz logout limpo no portal (se a aba estiver aberta) e fecha o Chrome por completo."""
     try:
-        if page is not None:
-            sair_portal_esocial(page)
+        pagina_alvo = page
+        if (pagina_alvo is None or pagina_alvo.is_closed()) and context is not None:
+            for aba in getattr(context, "pages", []):
+                try:
+                    if not aba.is_closed() and "esocial.gov.br" in (aba.url or "").lower():
+                        pagina_alvo = aba
+                        break
+                except Exception:
+                    continue
+
+        if pagina_alvo is not None:
+            _notificar(status_cb, "Encerrando sessão no portal eSocial (SAIR)...")
+            logout_ok = sair_portal_esocial(pagina_alvo, status_cb=status_cb)
+            if logout_ok:
+                _notificar(status_cb, "Sessão no portal eSocial encerrada com sucesso.")
+            else:
+                _notificar(status_cb, "Aviso: não foi possível confirmar o logout via botão SAIR antes de fechar o navegador.")
     finally:
         fechar_navegador(browser=browser, context=context, page=page)
         if playwright_mgr is not None:
@@ -175,7 +196,7 @@ def executar_lote_solicitacoes(
             if progresso_cb:
                 progresso_cb(idx, total, f"Concluído {idx}/{total}")
     finally:
-        _encerrar_sessao_e_navegador(playwright_mgr, browser, context, page)
+        _encerrar_sessao_e_navegador(playwright_mgr, browser, context, page, status_cb=status_cb)
         _finalizar_com_thread(com_ok)
 
     return lote_id
@@ -290,7 +311,7 @@ def executar_consulta_lote_downloads(
 
         repo.marcar_consulta_lote(lote_id, pasta_destino=str(pasta_destino))
     finally:
-        _encerrar_sessao_e_navegador(playwright_mgr, browser, context, page)
+        _encerrar_sessao_e_navegador(playwright_mgr, browser, context, page, status_cb=status_cb)
         _finalizar_com_thread(com_ok)
 
     return {"baixados": baixados_agora, "atualizados": atualizados}

@@ -3,7 +3,7 @@ import sys
 import threading
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog
 from typing import Any
 
 import customtkinter as ctk
@@ -17,8 +17,9 @@ from src.solicitacao_eventos import _separar_hora_minuto, _validar_data_br
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PASTA_DOWNLOADS_PADRAO = ROOT_DIR / "downloads"
 
-ctk.set_appearance_mode("System")
+ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
+ctk.ThemeManager.theme["CTkEntry"]["corner_radius"] = 0
 
 
 def _validar_config_periodo(
@@ -143,7 +144,10 @@ class AppESocial(ctk.CTk):
         frame_exec = ctk.CTkFrame(frame_exec_card, fg_color="transparent")
         frame_exec.pack(fill="x", padx=12, pady=10)
 
-        bloco_prog = ctk.CTkFrame(frame_exec, fg_color="transparent")
+        linha_sup = ctk.CTkFrame(frame_exec, fg_color="transparent")
+        linha_sup.pack(fill="x")
+
+        bloco_prog = ctk.CTkFrame(linha_sup, fg_color="transparent")
         bloco_prog.pack(side="left", fill="x", expand=True, padx=(0, 12))
 
         self.lbl_status_sol = ctk.CTkLabel(bloco_prog, text="Pronto.", anchor="w")
@@ -153,7 +157,7 @@ class AppESocial(ctk.CTk):
         self.prog_sol.set(0)
         self.prog_sol.pack(fill="x")
 
-        bloco_btns = ctk.CTkFrame(frame_exec, fg_color="transparent")
+        bloco_btns = ctk.CTkFrame(linha_sup, fg_color="transparent")
         bloco_btns.pack(side="right", anchor="s")
 
         self.btn_executar_sol = ctk.CTkButton(
@@ -175,6 +179,10 @@ class AppESocial(ctk.CTk):
             command=self._solicitar_cancelamento,
         )
         self.btn_cancelar_sol.pack(side="left")
+
+        self.lbl_feedback_sol = ctk.CTkLabel(
+            frame_exec, text="", anchor="w", justify="left", wraplength=920
+        )
 
         # Card 3: Interruptor entre Configuração do Lote e Logs
         frame_sol_inf = ctk.CTkFrame(v)
@@ -209,7 +217,7 @@ class AppESocial(ctk.CTk):
 
     def _construir_sol_config_conteudo(self, v: ctk.CTkFrame) -> None:
         frame_periodo = ctk.CTkFrame(v)
-        frame_periodo.pack(fill="x", padx=10, pady=(10, 6))
+        frame_periodo.pack(fill="x", padx=10, pady=(10, 14))
 
         ctk.CTkLabel(
             frame_periodo,
@@ -250,7 +258,7 @@ class AppESocial(ctk.CTk):
         ).pack(side="right")
 
         frame_add = ctk.CTkFrame(v, fg_color="transparent")
-        frame_add.pack(fill="x", padx=10, pady=4)
+        frame_add.pack(fill="x", padx=10, pady=(10, 8))
 
         ctk.CTkLabel(frame_add, text="Adicionar CNPJ avulso:").pack(side="left")
         self.ent_novo_cnpj = ctk.CTkEntry(frame_add, width=180, placeholder_text="00.000.000/0000-00")
@@ -272,7 +280,7 @@ class AppESocial(ctk.CTk):
             variable=self.var_todos,
             checkbox_width=16,
             checkbox_height=16,
-            corner_radius=3,
+            corner_radius=0,
             border_width=2,
             fg_color="#6c757d",
             hover_color="#5a6268",
@@ -334,7 +342,7 @@ class AppESocial(ctk.CTk):
                 variable=var,
                 checkbox_width=16,
                 checkbox_height=16,
-                corner_radius=3,
+                corner_radius=0,
                 border_width=2,
                 fg_color="#6c757d",
                 hover_color="#5a6268",
@@ -378,7 +386,7 @@ class AppESocial(ctk.CTk):
                 self.ent_cfg_h_fim.get(),
             )
         except ValueError as exc:
-            messagebox.showerror("Período Padrão inválido", str(exc), parent=self)
+            self._exibir_feedback("sol", f"Período Padrão inválido: {exc}", "erro")
             return
 
         for campos in self._cfg_campos_linha.values():
@@ -390,13 +398,14 @@ class AppESocial(ctk.CTk):
             ):
                 campos[chave].delete(0, "end")
                 campos[chave].insert(0, valor)
+        self._exibir_feedback("sol", "Período padrão aplicado na lista.", "sucesso")
 
     def _adicionar_cnpj(self) -> None:
         raw = self.ent_novo_cnpj.get().strip()
         try:
-            digitos, _ = normalizar_cnpj(raw)
+            digitos, cnpj_fmt = normalizar_cnpj(raw)
         except ValueError as exc:
-            messagebox.showerror("CNPJ inválido", str(exc), parent=self)
+            self._exibir_feedback("sol", f"CNPJ inválido: {exc}", "erro")
             return
 
         # Preserva marcações e edições já feitas nas linhas antes de recarregar
@@ -410,6 +419,7 @@ class AppESocial(ctk.CTk):
         self._cfg_selecionados_temp.add(digitos)
         self.ent_novo_cnpj.delete(0, "end")
         self._recarregar_lista_empresas()
+        self._exibir_feedback("sol", f"CNPJ {cnpj_fmt} adicionado à lista.", "sucesso")
 
     def _alternar_todos(self) -> None:
         marcar = self.var_todos.get()
@@ -425,7 +435,7 @@ class AppESocial(ctk.CTk):
                 self.ent_cfg_h_fim.get(),
             )
         except ValueError as exc:
-            messagebox.showerror("Período Padrão inválido", str(exc), parent=self)
+            self._exibir_feedback("sol", f"Período Padrão inválido: {exc}", "erro")
             return None
 
         empresas_map = {e["cnpj_digitos"]: e for e in self.repo.listar_empresas()}
@@ -445,10 +455,10 @@ class AppESocial(ctk.CTk):
                         campos["hora_fim"].get(),
                     )
                 except ValueError as exc:
-                    messagebox.showerror(
-                        "Período inválido",
-                        f"Empresa {emp['cnpj_formatado']}: {exc}",
-                        parent=self,
+                    self._exibir_feedback(
+                        "sol",
+                        f"Período inválido ({emp['cnpj_formatado']}): {exc}",
+                        "erro",
                     )
                     return None
             else:
@@ -463,7 +473,7 @@ class AppESocial(ctk.CTk):
             }
 
         if not selecionados:
-            messagebox.showwarning("Seleção vazia", "Marque ao menos um CNPJ para consultar.", parent=self)
+            self._exibir_feedback("sol", "Seleção vazia: marque ao menos um CNPJ para consultar.", "erro")
             return None
 
         self.periodo_padrao = periodo_padrao
@@ -510,7 +520,10 @@ class AppESocial(ctk.CTk):
         frame_dl_exec = ctk.CTkFrame(frame_dl_exec_card, fg_color="transparent")
         frame_dl_exec.pack(fill="x", padx=12, pady=10)
 
-        bloco_dl_prog = ctk.CTkFrame(frame_dl_exec, fg_color="transparent")
+        linha_dl_sup = ctk.CTkFrame(frame_dl_exec, fg_color="transparent")
+        linha_dl_sup.pack(fill="x")
+
+        bloco_dl_prog = ctk.CTkFrame(linha_dl_sup, fg_color="transparent")
         bloco_dl_prog.pack(side="left", fill="x", expand=True, padx=(0, 12))
 
         self.lbl_status_dl = ctk.CTkLabel(bloco_dl_prog, text="Pronto.", anchor="w")
@@ -520,7 +533,7 @@ class AppESocial(ctk.CTk):
         self.prog_dl.set(0)
         self.prog_dl.pack(fill="x")
 
-        bloco_dl_btns = ctk.CTkFrame(frame_dl_exec, fg_color="transparent")
+        bloco_dl_btns = ctk.CTkFrame(linha_dl_sup, fg_color="transparent")
         bloco_dl_btns.pack(side="right", anchor="s")
 
         self.btn_atualizar_dl = ctk.CTkButton(
@@ -542,6 +555,10 @@ class AppESocial(ctk.CTk):
             command=self._solicitar_cancelamento,
         )
         self.btn_cancelar_dl.pack(side="left")
+
+        self.lbl_feedback_dl = ctk.CTkLabel(
+            frame_dl_exec, text="", anchor="w", justify="left", wraplength=920
+        )
 
         # Card inferior com interruptor entre Lotes Registrados e Logs
         frame_lotes_card = ctk.CTkFrame(v)
@@ -739,6 +756,22 @@ class AppESocial(ctk.CTk):
             self._recarregar_lista_empresas()
         self._recarregar_cards_downloads()
 
+    def _exibir_feedback(self, aba: str, mensagem: str, tipo: str = "neutro") -> None:
+        alvo = self.lbl_feedback_sol if aba == "sol" else self.lbl_feedback_dl
+        if not mensagem:
+            alvo.configure(text="")
+            alvo.pack_forget()
+            return
+        if tipo == "sucesso":
+            cor = "#2ecc71"
+        elif tipo == "erro":
+            cor = "#e74c3c"
+        else:
+            cor = ("gray20", "gray85")
+        alvo.configure(text=mensagem, text_color=cor)
+        if not alvo.winfo_ismapped():
+            alvo.pack(fill="x", pady=(6, 0))
+
     def _solicitar_cancelamento(self) -> None:
         self.cancelar_event.set()
         self._logar("Cancelamento solicitado... aguardando etapa atual finalizar.")
@@ -749,7 +782,7 @@ class AppESocial(ctk.CTk):
 
         certificado = self.ent_certificado.get().strip()
         if not certificado:
-            messagebox.showwarning("Certificado obrigatório", "Informe o certificado digital.")
+            self._exibir_feedback("sol", "Certificado obrigatório: informe o certificado digital.", "erro")
             return
 
         selecionados = self._coletar_selecionados_validados()
@@ -769,6 +802,7 @@ class AppESocial(ctk.CTk):
         ]
 
         self.cancelar_event.clear()
+        self._exibir_feedback("sol", "", "neutro")
         self._definir_estado_execucao(True)
         self.prog_sol.set(0)
         self.seg_sol_visao.set("Logs")
@@ -793,10 +827,28 @@ class AppESocial(ctk.CTk):
                         ),
                     ),
                 )
-                self._logar(f"Lote #{lote_id} finalizado.")
+                msg_fim = f"Lote #{lote_id} finalizado."
+                self._logar(msg_fim)
+                if self.cancelar_event.is_set():
+                    self.after(
+                        0,
+                        lambda lid=lote_id: self._exibir_feedback(
+                            "sol", f"Lote #{lid} interrompido por cancelamento.", "erro"
+                        ),
+                    )
+                else:
+                    self.after(
+                        0,
+                        lambda lid=lote_id: self._exibir_feedback(
+                            "sol", f"Lote #{lid} concluído com sucesso.", "sucesso"
+                        ),
+                    )
             except Exception as exc:
                 self._logar(f"ERRO: {exc}")
-                self.after(0, lambda err=str(exc): messagebox.showerror("Erro na execução", err))
+                self.after(
+                    0,
+                    lambda err=str(exc): self._exibir_feedback("sol", f"Erro na execução: {err}", "erro"),
+                )
             finally:
                 self.after(0, lambda: self._definir_estado_execucao(False))
 
@@ -808,10 +860,13 @@ class AppESocial(ctk.CTk):
 
         pasta_destino = self.ent_pasta.get().strip()
         if not pasta_destino:
-            messagebox.showwarning("Pasta inválida", "Informe a pasta de destino dos downloads.")
+            self._exibir_feedback(
+                "dl", "Pasta inválida: informe a pasta de destino dos downloads.", "erro"
+            )
             return
 
         self.cancelar_event.clear()
+        self._exibir_feedback("dl", "", "neutro")
         self._definir_estado_execucao(True)
         self.prog_dl.set(0)
         self.seg_dl_visao.set("Logs")
@@ -841,10 +896,21 @@ class AppESocial(ctk.CTk):
                     f"{resumo['baixados']} arquivo(s) baixado(s), {resumo['atualizados']} item(ns) atualizado(s)."
                 )
                 self._logar(msg_fim)
-                self.after(0, lambda: messagebox.showinfo("Consulta concluída", msg_fim))
+                if self.cancelar_event.is_set():
+                    self.after(
+                        0,
+                        lambda lid=lote_id: self._exibir_feedback(
+                            "dl", f"Consulta do Lote #{lid} interrompida por cancelamento.", "erro"
+                        ),
+                    )
+                else:
+                    self.after(0, lambda msg=msg_fim: self._exibir_feedback("dl", msg, "sucesso"))
             except Exception as exc:
                 self._logar(f"ERRO na consulta do Lote #{lote_id}: {exc}")
-                self.after(0, lambda err=str(exc): messagebox.showerror("Erro na consulta", err))
+                self.after(
+                    0,
+                    lambda err=str(exc): self._exibir_feedback("dl", f"Erro na consulta: {err}", "erro"),
+                )
             finally:
                 self.after(0, lambda: self._definir_estado_execucao(False))
 
