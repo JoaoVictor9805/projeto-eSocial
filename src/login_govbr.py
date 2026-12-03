@@ -9,8 +9,10 @@ warnings.filterwarnings("ignore", message=".*Apply externally defined coinit_fla
 
 import ctypes
 from contextlib import contextmanager
+import json
 import logging
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -221,6 +223,38 @@ def liberar_porta_se_ocupada():
         time.sleep(1)
 
 
+def _limpar_sessao_perfil_chrome(user_data_dir: Path = CHROME_USER_DATA) -> None:
+    """Remove abas/sessões salvas do perfil persistente para evitar restauração da tela de saída."""
+    perfil_default = user_data_dir / "Default"
+    if not perfil_default.exists():
+        return
+
+    pasta_sessions = perfil_default / "Sessions"
+    if pasta_sessions.exists():
+        shutil.rmtree(pasta_sessions, ignore_errors=True)
+
+    for nome_arq in ("Current Session", "Last Session", "Current Tabs", "Last Tabs"):
+        arq = perfil_default / nome_arq
+        try:
+            if arq.exists():
+                arq.unlink()
+        except Exception:
+            pass
+
+    prefs_path = perfil_default / "Preferences"
+    if prefs_path.exists():
+        try:
+            prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+            if isinstance(prefs, dict):
+                perfil = prefs.setdefault("profile", {})
+                if isinstance(perfil, dict):
+                    perfil["exit_type"] = "Normal"
+                    perfil["exited_cleanly"] = True
+                prefs_path.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+
 def iniciar_chrome_hibrido(url_login: str = URL_LOGIN):
     """
     Inicia o executável oficial do Google Chrome com perfil persistente e porta CDP.
@@ -228,6 +262,7 @@ def iniciar_chrome_hibrido(url_login: str = URL_LOGIN):
     """
     global CHROME_PROC
     CHROME_USER_DATA.mkdir(parents=True, exist_ok=True)
+    _limpar_sessao_perfil_chrome(CHROME_USER_DATA)
     cmd = [
         CHROME_PATH,
         f"--remote-debugging-port={CDP_PORT}",
@@ -236,6 +271,8 @@ def iniciar_chrome_hibrido(url_login: str = URL_LOGIN):
         "--start-maximized",
         "--no-first-run",
         "--no-default-browser-check",
+        "--disable-session-crashed-bubble",
+        "--hide-crash-restore-bubble",
         "--disable-blink-features=AutomationControlled",
         url_login,
     ]
@@ -509,7 +546,13 @@ def fechar_navegador(browser=None, context=None, page=None):
     except Exception:
         pass
 
-    matar_processos_chrome_automacao()
+    for _ in range(10):
+        if not porta_em_uso(CDP_PORT):
+            break
+        time.sleep(0.25)
+
+    if porta_em_uso(CDP_PORT):
+        matar_processos_chrome_automacao()
 
     try:
         desktop = Desktop(backend="uia")

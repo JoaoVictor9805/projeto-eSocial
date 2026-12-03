@@ -225,6 +225,11 @@ def sair_portal_esocial(
         except PlaywrightTimeoutError:
             page.wait_for_load_state("domcontentloaded", timeout=5000)
 
+        try:
+            page.goto("about:blank", wait_until="domcontentloaded", timeout=5000)
+        except Exception:
+            pass
+
         logger.info("[SESSAO] Sessão encerrada com sucesso no portal.")
         return True
     except Exception as exc:
