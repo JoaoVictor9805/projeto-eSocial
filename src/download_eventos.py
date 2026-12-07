@@ -1,7 +1,7 @@
 import logging
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
@@ -20,6 +20,8 @@ SEL_PAGINA_ATUAL = "#DataTables_Table_0_paginate a.paginate_button.current"
 SEL_BOTAO_PROXIMA_PAGINA = "#DataTables_Table_0_next"
 
 SITUACAO_DISPONIVEL = "Disponível para Baixar"
+SITUACAO_NENHUM_EVENTO = "Nenhum evento encontrado"
+MAX_TENTATIVAS_DOWNLOAD = 3
 
 # Lê em uma única chamada todas as linhas visíveis da página atual do DataTables.
 _JS_LER_LINHAS_VISIVEIS = """
@@ -149,6 +151,28 @@ def _avancar_proxima_pagina(page: Page, timeout_ms: int = 15000) -> bool:
     return True
 
 
+def _sanitizar_nome_arquivo(nome_sugerido: str, numero_solicitacao: str) -> str:
+    """Remove diretórios e caracteres inválidos no Windows do nome sugerido pelo portal."""
+    apenas_nome = Path(str(nome_sugerido or "")).name
+    limpo = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", apenas_nome).strip(" .")
+    if not limpo:
+        limpo = f"pedido_{numero_solicitacao}.zip"
+    if numero_solicitacao and numero_solicitacao not in limpo:
+        return f"{numero_solicitacao}_{limpo}"
+    return limpo
+
+
+def _localizar_link_download_linha(page: Page, numero_solicitacao: str) -> Any:
+    """Localiza o link `a.icone-baixar` dentro da linha exata da tabela (sem interpolar href no CSS)."""
+    padrao_num = re.compile(rf"^\s*{re.escape(numero_solicitacao)}\s*$")
+    linha = page.locator(f"{SEL_TABELA_SOLICITACOES} tbody tr").filter(
+        has=page.locator("td:first-child", has_text=padrao_num)
+    ).first
+    link_baixar = linha.locator("a.icone-baixar").first
+    link_baixar.wait_for(state="visible", timeout=5000)
+    return link_baixar
+
+
 def _salvar_download_linha(
     page: Page,
     link_baixar: Any,
@@ -162,15 +186,44 @@ def _salvar_download_linha(
         link_baixar.click()
 
     download = download_info.value
-    nome_sugerido = download.suggested_filename or f"pedido_{numero_solicitacao}.zip"
-    if numero_solicitacao and numero_solicitacao not in nome_sugerido:
-        nome_arquivo = f"{numero_solicitacao}_{nome_sugerido}"
-    else:
-        nome_arquivo = nome_sugerido
-
+    nome_arquivo = _sanitizar_nome_arquivo(download.suggested_filename, numero_solicitacao)
     caminho_final = pasta_destino / nome_arquivo
     download.save_as(str(caminho_final))
     return caminho_final
+
+
+def _baixar_com_retentativa(
+    page: Page,
+    numero_solicitacao: str,
+    pasta_destino: Path,
+    timeout_ms: int,
+    max_tentativas: int = MAX_TENTATIVAS_DOWNLOAD,
+) -> Path:
+    """Tenta baixar o arquivo da solicitação até `max_tentativas` vezes antes de propagar erro."""
+    ultimo_erro: Exception | None = None
+    for tentativa in range(1, max_tentativas + 1):
+        try:
+            link_baixar = _localizar_link_download_linha(page, numero_solicitacao)
+            return _salvar_download_linha(
+                page=page,
+                link_baixar=link_baixar,
+                numero_solicitacao=numero_solicitacao,
+                pasta_destino=pasta_destino,
+                timeout_ms=timeout_ms,
+            )
+        except Exception as exc:
+            ultimo_erro = exc
+            logger.warning(
+                f"[DOWNLOAD] Tentativa {tentativa}/{max_tentativas} falhou para pedido "
+                f"{numero_solicitacao}: {exc}"
+            )
+            if tentativa < max_tentativas:
+                try:
+                    page.wait_for_timeout(1000)
+                except Exception:
+                    pass
+    assert ultimo_erro is not None
+    raise ultimo_erro
 
 
 def baixar_solicitacoes_disponiveis(
@@ -221,11 +274,8 @@ def baixar_solicitacoes_disponiveis(
             })
 
             if baixar:
-                link_baixar = page.locator(f'a.icone-baixar[href="{href_download}"]').first
-                link_baixar.wait_for(state="visible", timeout=5000)
-                caminho = _salvar_download_linha(
+                caminho = _baixar_com_retentativa(
                     page=page,
-                    link_baixar=link_baixar,
                     numero_solicitacao=numero,
                     pasta_destino=destino,
                     timeout_ms=timeout_ms,
@@ -266,7 +316,14 @@ def _linha_corresponde_item(linha_tabela: dict[str, str], item_lote: dict[str, A
     dt_ini = str(item_lote.get("data_inicio") or "").strip()
     dt_fim = str(item_lote.get("data_fim") or "").strip()
     detalhamento = linha_tabela.get("detalhamento") or ""
-    return bool(dt_ini and dt_fim and dt_ini in detalhamento and dt_fim in detalhamento)
+    if not (dt_ini and dt_fim and dt_ini in detalhamento and dt_fim in detalhamento):
+        return False
+
+    h_ini = str(item_lote.get("hora_inicio") or "").strip()
+    h_fim = str(item_lote.get("hora_fim") or "").strip()
+    if h_ini and h_fim and re.search(r"\d{2}:\d{2}", detalhamento):
+        return h_ini in detalhamento and h_fim in detalhamento
+    return True
 
 
 def consultar_e_baixar_itens_lote(
@@ -275,20 +332,27 @@ def consultar_e_baixar_itens_lote(
     pasta_empresa: Path | str,
     timeout_ms: int = 60000,
     lote_com_7_dias: bool = False,
+    on_item_atualizado: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Para um CNPJ já ativo na página de Consulta (após `executar_consulta_todas_solicitacoes`),
     localiza cada item pendente do lote na tabela, baixa os que estiverem 'Disponível para Baixar'
-    na `pasta_empresa` e retorna a lista com o status atualizado de cada item.
+    na `pasta_empresa` (com até 3 tentativas e persistência imediata via `on_item_atualizado`)
+    e retorna a lista com o status atualizado de cada item.
     """
     destino = Path(pasta_empresa)
     resultados: list[dict[str, Any]] = []
     pendentes: dict[int, dict[str, Any]] = {}
 
+    def _registrar_resultado(res: dict[str, Any]) -> None:
+        resultados.append(res)
+        if on_item_atualizado:
+            on_item_atualizado(res)
+
     for item in itens_lote:
         arq_existente = str(item.get("arquivo_baixado") or "").strip()
         if item.get("status") == "Baixado" and arq_existente and Path(arq_existente).exists():
-            resultados.append({
+            _registrar_resultado({
                 "item_id": item["id"],
                 "numero_solicitacao": item.get("numero_solicitacao") or "",
                 "status": "Baixado",
@@ -301,7 +365,11 @@ def consultar_e_baixar_itens_lote(
     if not pendentes:
         return resultados
 
-    numeros_atribuidos: set[str] = set()
+    numeros_atribuidos: set[str] = {
+        str(it.get("numero_solicitacao") or "").strip()
+        for it in itens_lote
+        if str(it.get("numero_solicitacao") or "").strip() and int(it["id"]) not in pendentes
+    }
     paginas_percorridas = 0
 
     while pendentes:
@@ -327,25 +395,36 @@ def consultar_e_baixar_itens_lote(
             situacao = row["situacao"] or "Desconhecido"
 
             if SITUACAO_DISPONIVEL.lower() in situacao.lower() and row["href_download"]:
-                link_baixar = page.locator(f'a.icone-baixar[href="{row["href_download"]}"]').first
-                link_baixar.wait_for(state="visible", timeout=5000)
-                caminho = _salvar_download_linha(
-                    page=page,
-                    link_baixar=link_baixar,
-                    numero_solicitacao=num_row,
-                    pasta_destino=destino,
-                    timeout_ms=timeout_ms,
-                )
-                resultados.append({
-                    "item_id": item_id_match,
-                    "numero_solicitacao": num_row,
-                    "status": "Baixado",
-                    "detalhe_status": f"Baixado em {destino.name}",
-                    "arquivo_baixado": str(caminho),
-                })
+                try:
+                    caminho = _baixar_com_retentativa(
+                        page=page,
+                        numero_solicitacao=num_row,
+                        pasta_destino=destino,
+                        timeout_ms=timeout_ms,
+                    )
+                    _registrar_resultado({
+                        "item_id": item_id_match,
+                        "numero_solicitacao": num_row,
+                        "status": "Baixado",
+                        "detalhe_status": f"Baixado em {destino.name}",
+                        "arquivo_baixado": str(caminho),
+                    })
+                except Exception as exc:
+                    _registrar_resultado({
+                        "item_id": item_id_match,
+                        "numero_solicitacao": num_row,
+                        "status": "Erro ao baixar",
+                        "detalhe_status": (
+                            f"Falha ao baixar após {MAX_TENTATIVAS_DOWNLOAD} tentativas: {exc}"
+                        ),
+                        "arquivo_baixado": "",
+                    })
             else:
                 sit_lower = situacao.lower()
-                if lote_com_7_dias and any(
+                if SITUACAO_NENHUM_EVENTO.lower() in sit_lower:
+                    status_item = SITUACAO_NENHUM_EVENTO
+                    detalhe = "Nenhum evento encontrado no período consultado."
+                elif lote_com_7_dias and any(
                     k in sit_lower for k in ("indispon", "expirad", "exclu")
                 ):
                     status_item = "Indisponível"
@@ -356,7 +435,7 @@ def consultar_e_baixar_itens_lote(
                 else:
                     status_item = situacao
                     detalhe = f"Situação no portal: {situacao}."
-                resultados.append({
+                _registrar_resultado({
                     "item_id": item_id_match,
                     "numero_solicitacao": num_row,
                     "status": status_item,
@@ -377,7 +456,7 @@ def consultar_e_baixar_itens_lote(
         else:
             status_nao_loc = "Não localizado"
             detalhe_nao_loc = "Solicitação não encontrada na tabela de Consulta."
-        resultados.append({
+        _registrar_resultado({
             "item_id": item_id,
             "numero_solicitacao": str(item_lote.get("numero_solicitacao") or ""),
             "status": status_nao_loc,

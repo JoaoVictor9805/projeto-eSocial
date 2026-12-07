@@ -65,8 +65,38 @@ CERTIFICADO_PADRAO = "J E A ASSESSORIA EMPRESARIAL LTDA:27946340000166"
 # Configurações do Chrome Real e Porta CDP
 CHROME_PATH = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 CHROME_USER_DATA_NAME = "User Data_RoboESocial"
-CHROME_USER_DATA = Path(os.environ["LOCALAPPDATA"]) / "Google" / "Chrome" / CHROME_USER_DATA_NAME
+_LOCAL_APPDATA = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+CHROME_USER_DATA = _LOCAL_APPDATA / "Google" / "Chrome" / CHROME_USER_DATA_NAME
 CDP_PORT = 9222
+
+
+def _localizar_executavel_chrome() -> str:
+    """Localiza o executável do Google Chrome no Windows com fallbacks padrão."""
+    candidatos = [
+        Path(CHROME_PATH),
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Google"
+        / "Chrome"
+        / "Application"
+        / "chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+        / "Google"
+        / "Chrome"
+        / "Application"
+        / "chrome.exe",
+        _LOCAL_APPDATA / "Google" / "Chrome" / "Application" / "chrome.exe",
+    ]
+    for cand in candidatos:
+        if cand.is_file():
+            return str(cand)
+
+    no_path = shutil.which("chrome") or shutil.which("chrome.exe")
+    if no_path:
+        return no_path
+
+    raise FileNotFoundError(
+        "Google Chrome não encontrado nos caminhos padrão nem no PATH do sistema."
+    )
 
 # Delays para acompanhamento visual e estabilidade
 DELAY_ENTRE_ACOES_S = 0.5
@@ -153,6 +183,57 @@ CHROME_PROC: Optional[subprocess.Popen] = None
 def porta_em_uso(porta: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         return s.connect_ex(("127.0.0.1", porta)) == 0
+
+
+def _obter_pids_chrome_automacao() -> set[int]:
+    """Retorna os PIDs dos processos Chrome pertencentes exclusivamente ao perfil da automação."""
+    pids: set[int] = set()
+    if CHROME_PROC is not None and CHROME_PROC.poll() is None:
+        pids.add(int(CHROME_PROC.pid))
+
+    try:
+        ps_cmd = (
+            "& { Get-CimInstance Win32_Process | "
+            f"Where-Object {{ $_.Name -eq 'chrome.exe' -and $_.CommandLine -like '*{CHROME_USER_DATA_NAME}*' }} | "
+            "Select-Object -ExpandProperty ProcessId }"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        for linha in res.stdout.splitlines():
+            linha = linha.strip()
+            if linha.isdigit():
+                pids.add(int(linha))
+    except Exception:
+        pass
+
+    return pids
+
+
+def _pid_janela(win) -> Optional[int]:
+    """Extrai o process_id de uma janela UIA de forma segura."""
+    try:
+        pid = getattr(win.element_info, "process_id", None)
+        return int(pid) if pid is not None else None
+    except Exception:
+        return None
+
+
+def _eh_janela_chrome_automacao(win, pids_automacao: set[int]) -> bool:
+    """Verifica se a janela UIA pertence ao Chrome da automação (nunca ao Chrome pessoal)."""
+    try:
+        cls = win.class_name()
+        if cls != "Chrome_WidgetWin_1":
+            return False
+        win_pid = _pid_janela(win)
+        if not pids_automacao or win_pid is None:
+            return False
+        return win_pid in pids_automacao
+    except Exception:
+        return False
 
 
 def matar_processos_chrome_automacao():
@@ -261,10 +342,11 @@ def iniciar_chrome_hibrido(url_login: str = URL_LOGIN):
     O Playwright NÃO é conectado durante a inicialização, evitando sinalização de automação no gov.br.
     """
     global CHROME_PROC
+    chrome_exe = _localizar_executavel_chrome()
     CHROME_USER_DATA.mkdir(parents=True, exist_ok=True)
     _limpar_sessao_perfil_chrome(CHROME_USER_DATA)
     cmd = [
-        CHROME_PATH,
+        chrome_exe,
         f"--remote-debugging-port={CDP_PORT}",
         f"--user-data-dir={CHROME_USER_DATA}",
         "--window-position=0,0",
@@ -328,35 +410,23 @@ def focar_janela_segura(win, *args, **kwargs):
 
 
 def obter_janela_chrome(timeout_segundos: int = 30):
-    """Localiza exclusivamente a janela principal do Google Chrome aberta."""
+    """Localiza exclusivamente a janela principal do Google Chrome da automação (via PID/perfil)."""
     desktop = Desktop(backend="uia")
     fim = time.time() + timeout_segundos
     while time.time() < fim:
         try:
+            pids_automacao = _obter_pids_chrome_automacao()
             for win in desktop.windows():
-                txt = win.window_text()
-                cls = win.class_name()
-                txt_lower = txt.lower()
-                if any(
-                    ignorar in txt_lower
-                    for ignorar in [
-                        "antigravity",
-                        "visual studio code",
-                        "vscode",
-                        "microsoft edge",
-                        "msedge",
-                        "agendador de tarefas",
-                        "task scheduler",
-                    ]
-                ):
+                if not _eh_janela_chrome_automacao(win, pids_automacao):
                     continue
-                if cls == "Chrome_WidgetWin_1" and ("google chrome" in txt_lower or txt_lower.endswith("chrome")):
+                txt_lower = (win.window_text() or "").lower()
+                if txt_lower:
                     focar_janela_segura(win)
                     return win
         except Exception:
             pass
         time.sleep(0.8)
-    raise TimeoutError("Janela do Google Chrome não encontrada dentro do tempo limite.")
+    raise TimeoutError("Janela do Google Chrome da automação não encontrada dentro do tempo limite.")
 
 
 @contextmanager
@@ -555,25 +625,12 @@ def fechar_navegador(browser=None, context=None, page=None):
         matar_processos_chrome_automacao()
 
     try:
-        desktop = Desktop(backend="uia")
-        for win in desktop.windows():
-            cls = win.class_name()
-            txt_lower = win.window_text().lower()
-            if any(
-                ignorar in txt_lower
-                for ignorar in [
-                    "antigravity",
-                    "visual studio code",
-                    "vscode",
-                    "microsoft edge",
-                    "msedge",
-                    "agendador de tarefas",
-                    "task scheduler",
-                ]
-            ):
-                continue
-            if cls == "Chrome_WidgetWin_1" and ("google chrome" in txt_lower or txt_lower.endswith("chrome")):
-                win.close()
+        pids_automacao = _obter_pids_chrome_automacao()
+        if pids_automacao:
+            desktop = Desktop(backend="uia")
+            for win in desktop.windows():
+                if _eh_janela_chrome_automacao(win, pids_automacao):
+                    win.close()
     except Exception:
         pass
 
@@ -759,29 +816,18 @@ def clicar_botao_govbr_garantido(
 
 def _janela_chrome_ja_no_portal(palavras_titulo: tuple[str, ...] = PALAVRAS_TITULO_PORTAL_LOGADO) -> bool:
     """
-    Verifica via UIA se a janela do Chrome já saiu da tela de autenticação do gov.br
+    Verifica via UIA se a janela do Chrome da automação já saiu da tela de autenticação do gov.br
     e entrou no portal destino (ex.: redirecionamento automático por cookie/sessão).
     """
     try:
+        pids_automacao = _obter_pids_chrome_automacao()
         desktop = Desktop(backend="uia")
         for win in desktop.windows():
-            titulo = (win.window_text() or "").lower()
-            if not titulo or any(
-                ignorar in titulo
-                for ignorar in [
-                    "antigravity",
-                    "visual studio code",
-                    "vscode",
-                    "microsoft edge",
-                    "msedge",
-                    "agendador de tarefas",
-                    "task scheduler",
-                ]
-            ):
+            if not _eh_janela_chrome_automacao(win, pids_automacao):
                 continue
-            cls = win.class_name()
+            titulo = (win.window_text() or "").lower()
             if (
-                cls == "Chrome_WidgetWin_1"
+                titulo
                 and any(p in titulo for p in palavras_titulo)
                 and "gov.br" not in titulo
                 and "acesse sua conta" not in titulo
@@ -937,11 +983,8 @@ def confirmar_popup_certificado(timeout_segundos: int = 25) -> bool:
 
         time.sleep(0.8)
 
-    logger.info("[FASE 1 - SO] Enviando tecla ENTER para confirmar certificado...")
-    time.sleep(0.8)
-    send_keys("{ENTER}")
-    time.sleep(2.0)
-    return True
+    logger.warning("[FASE 1 - SO] Timeout ao aguardar confirmação do popup de certificado.")
+    return False
 
 
 def extrair_documento_certificado(cert_nome: str) -> str:
@@ -995,9 +1038,14 @@ def selecionar_e_confirmar_certificado(
             raise VerificacaoDuasEtapasException("Tela de Verificação em duas etapas (2FA) detectada.")
 
         try:
+            pids_automacao = _obter_pids_chrome_automacao()
             desktop = Desktop(backend="uia")
             janela_cert = None
             for win in desktop.windows():
+                if win.class_name() == "Chrome_WidgetWin_1" and not _eh_janela_chrome_automacao(
+                    win, pids_automacao
+                ):
+                    continue
                 titulo = win.window_text().lower()
                 if any(
                     ignorar in titulo
@@ -1070,15 +1118,18 @@ def selecionar_e_confirmar_certificado(
                     if not item_alvo:
                         logger.info(
                             f"[CERTIFICADO] Certificado '{termo_str}' não visível de imediato. "
-                            "Percorrendo lista com rolagem (seta para baixo)..."
+                            "Percorrendo lista com rolagem (até 100 itens)..."
                         )
+                        focar_janela_segura(janela_cert)
                         send_keys("{HOME}")
                         time.sleep(0.4)
-                        for passo in range(50):
+                        for passo in range(100):
                             item_alvo = buscar_item_na_arvore()
                             if item_alvo:
                                 logger.info(f"[CERTIFICADO] Certificado localizado após rolagem no passo {passo + 1}!")
                                 break
+                            if passo > 0 and passo % 25 == 0:
+                                focar_janela_segura(janela_cert)
                             send_keys("{DOWN}")
                             time.sleep(0.15)
 
@@ -1093,7 +1144,7 @@ def selecionar_e_confirmar_certificado(
                             logger.warning(f"[CERTIFICADO] Falha no click_input direto: {e_click}. Tentando via ENTER...")
                     else:
                         logger.error(
-                            f"[CERTIFICADO] ERRO: Certificado '{termo_str}' NÃO foi localizado no Windows (verificados até 50 itens). "
+                            f"[CERTIFICADO] ERRO: Certificado '{termo_str}' NÃO foi localizado no Windows (verificados até 100 itens). "
                             "Cancelando seleção para evitar login com certificado incorreto."
                         )
                         try:

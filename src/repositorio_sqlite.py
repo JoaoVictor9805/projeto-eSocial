@@ -1,5 +1,6 @@
 import re
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -9,6 +10,16 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DB_PADRAO = ROOT_DIR / "data" / "esocial.db"
 LIMITE_PEDIDOS_DIA_POR_CNPJ = 100
 DIAS_EXPIRACAO_LOTE = 8
+ESTADOS_FINAIS_ITEM = (
+    "Baixado",
+    "Cancelado",
+    "Indisponível",
+    "Sem registros",
+    "Nenhum evento encontrado",
+    "Erro na solicitação",
+    "Data inválida",
+    "Erro",
+)
 
 
 def _agora_iso() -> str:
@@ -16,13 +27,31 @@ def _agora_iso() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _normalizar_cnpj_basico(cnpj: str) -> tuple[str, str]:
-    """Extrai os 14 dígitos do CNPJ e devolve (digitos, formatado)."""
+def _calcular_dv_cnpj(base: str, pesos: tuple[int, ...]) -> int:
+    """Calcula um dígito verificador de CNPJ pelo algoritmo módulo 11."""
+    soma = sum(int(digito) * peso for digito, peso in zip(base, pesos))
+    resto = soma % 11
+    return 0 if resto < 2 else 11 - resto
+
+
+def normalizar_cnpj(cnpj: str) -> tuple[str, str]:
+    """Valida dígitos verificadores e devolve o CNPJ em (digitos, formatado)."""
     digitos = re.sub(r"\D", "", str(cnpj or ""))
     if len(digitos) != 14:
         raise ValueError(f"CNPJ inválido: '{cnpj}'. Informe exatamente 14 dígitos.")
+    if len(set(digitos)) == 1:
+        raise ValueError(f"CNPJ inválido: '{cnpj}'. Sequência repetida não permitida.")
+
+    dv1 = _calcular_dv_cnpj(digitos[:12], (5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2))
+    dv2 = _calcular_dv_cnpj(digitos[:13], (6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2))
+    if int(digitos[12]) != dv1 or int(digitos[13]) != dv2:
+        raise ValueError(f"CNPJ inválido (dígito verificador incorreto): '{cnpj}'.")
+
     formatado = f"{digitos[:2]}.{digitos[2:5]}.{digitos[5:8]}/{digitos[8:12]}-{digitos[12:]}"
     return digitos, formatado
+
+
+_normalizar_cnpj_basico = normalizar_cnpj
 
 
 class RepositorioESocial:
@@ -31,22 +60,37 @@ class RepositorioESocial:
     def __init__(self, db_path: Path | str | None = None):
         self.db_path = Path(db_path) if db_path else DB_PADRAO
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._configurar_wal()
         self._criar_tabelas()
+
+    def _configurar_wal(self) -> None:
+        """Ativa modo WAL para permitir leituras/escritas concorrentes sem travamentos."""
+        with self._lock:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            try:
+                conn.execute("PRAGMA journal_mode = WAL;")
+                conn.execute("PRAGMA busy_timeout = 10000;")
+                conn.commit()
+            finally:
+                conn.close()
 
     @contextmanager
     def _conectar(self) -> Iterator[sqlite3.Connection]:
-        """Abre conexão SQLite com Row factory, FKs ativadas e fechamento garantido ao sair."""
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        """Abre conexão SQLite com Row factory, lock por processo e fechamento garantido ao sair."""
+        with self._lock:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 10000;")
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def _criar_tabelas(self) -> None:
         """Cria as tabelas `empresas`, `lotes` e `lote_itens` caso ainda não existam."""
@@ -282,7 +326,8 @@ class RepositorioESocial:
 
     def listar_lotes_resumo(self) -> list[dict[str, Any]]:
         """Retorna os lotes do mais recente para o mais antigo com contadores por status."""
-        sql = """
+        finais_sql = ", ".join(f"'{s}'" for s in ESTADOS_FINAIS_ITEM)
+        sql = f"""
         SELECT
             l.id,
             l.certificado,
@@ -291,8 +336,9 @@ class RepositorioESocial:
             l.pasta_destino,
             COUNT(i.id) AS total_itens,
             SUM(CASE WHEN i.status = 'Baixado' THEN 1 ELSE 0 END) AS total_baixados,
-            SUM(CASE WHEN i.status LIKE 'Erro%' THEN 1 ELSE 0 END) AS total_erros,
-            SUM(CASE WHEN i.status NOT IN ('Baixado') AND i.status NOT LIKE 'Erro%' THEN 1 ELSE 0 END) AS total_pendentes
+            SUM(CASE WHEN i.status LIKE 'Erro%' OR i.status = 'Data inválida' THEN 1 ELSE 0 END) AS total_erros,
+            SUM(CASE WHEN i.status NOT IN ('Baixado', 'Cancelado', 'Indisponível', 'Sem registros', 'Nenhum evento encontrado', 'Data inválida') AND i.status NOT LIKE 'Erro%' THEN 1 ELSE 0 END) AS total_pendentes,
+            SUM(CASE WHEN i.status NOT IN ({finais_sql}) THEN 1 ELSE 0 END) AS total_consultaveis
         FROM lotes l
         LEFT JOIN lote_itens i ON i.lote_id = l.id
         GROUP BY l.id
@@ -312,7 +358,7 @@ class RepositorioESocial:
         return [dict(r) for r in rows]
 
     def contar_pedidos_hoje_por_cnpj(self, cnpjs: list[str] | None = None) -> dict[str, int]:
-        """Conta quantos pedidos válidos (não-Erro/não-Cancelado) foram registrados hoje por CNPJ."""
+        """Conta pedidos registrados hoje por CNPJ (exclui cancelados e datas inválidas antes do envio)."""
         hoje = datetime.now().strftime("%Y-%m-%d")
         with self._conectar() as conn:
             rows = conn.execute(
@@ -321,8 +367,7 @@ class RepositorioESocial:
                 FROM lote_itens i
                 JOIN lotes l ON l.id = i.lote_id
                 WHERE substr(l.criado_em, 1, 10) = ?
-                  AND i.status NOT LIKE 'Erro%'
-                  AND i.status <> 'Cancelado'
+                  AND i.status NOT IN ('Cancelado', 'Data inválida')
                 GROUP BY i.cnpj_digitos
                 """,
                 (hoje,),
@@ -333,7 +378,7 @@ class RepositorioESocial:
         return contagem
 
     def expirar_lotes_antigos(self, dias_limite: int = DIAS_EXPIRACAO_LOTE) -> int:
-        """Marca como 'Indisponível' itens pendentes/solicitados de lotes com `dias_limite` ou mais dias."""
+        """Marca como 'Indisponível' itens não-finais de lotes com `dias_limite` ou mais dias."""
         hoje = datetime.now().date()
         agora = _agora_iso()
         lotes_expirados: list[int] = []
@@ -350,16 +395,17 @@ class RepositorioESocial:
             if not lotes_expirados:
                 return 0
 
-            placeholders = ",".join("?" for _ in lotes_expirados)
+            placeholders_lotes = ",".join("?" for _ in lotes_expirados)
+            placeholders_finais = ",".join("?" for _ in ESTADOS_FINAIS_ITEM)
             cur = conn.execute(
                 f"""
                 UPDATE lote_itens
                 SET status = 'Indisponível',
                     detalhe_status = 'Prazo de download expirado (lote com 8+ dias).',
                     atualizado_em = ?
-                WHERE lote_id IN ({placeholders})
-                  AND status IN ('Solicitado', 'Pendente', 'Não localizado')
+                WHERE lote_id IN ({placeholders_lotes})
+                  AND status NOT IN ({placeholders_finais})
                 """,
-                [agora, *lotes_expirados],
+                [agora, *lotes_expirados, *ESTADOS_FINAIS_ITEM],
             )
             return cur.rowcount

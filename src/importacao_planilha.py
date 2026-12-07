@@ -1,3 +1,4 @@
+import logging
 import re
 from pathlib import Path
 
@@ -5,6 +6,8 @@ import openpyxl
 
 from src.perfil_esocial import normalizar_cnpj
 from src.repositorio_sqlite import RepositorioESocial
+
+logger = logging.getLogger("RoboESocial")
 
 
 def ler_empresas_de_xlsx(caminho: Path | str) -> tuple[list[tuple[str, str]], int]:
@@ -38,8 +41,12 @@ def ler_empresas_de_xlsx(caminho: Path | str) -> tuple[list[tuple[str, str]], in
             raise ValueError('Colunas "Empresas" e "CNPJ" não encontradas na planilha.')
 
         registros: list[tuple[str, str]] = []
+        cnpjs_vistos: set[str] = set()
         ignoradas = 0
-        for row in aba_encontrada.iter_rows(min_row=linha_cabecalho + 1, values_only=True):
+        for num_linha, row in enumerate(
+            aba_encontrada.iter_rows(min_row=linha_cabecalho + 1, values_only=True),
+            start=linha_cabecalho + 1,
+        ):
             raw_emp = row[idx_emp] if idx_emp < len(row) else None
             raw_cnpj = row[idx_cnpj] if idx_cnpj < len(row) else None
             razao = str(raw_emp or "").strip()
@@ -47,14 +54,19 @@ def ler_empresas_de_xlsx(caminho: Path | str) -> tuple[list[tuple[str, str]], in
             if raw_cnpj is None or str(raw_cnpj).strip() == "":
                 if razao:
                     ignoradas += 1
+                    logger.warning(f"[IMPORTACAO] Linha {num_linha} ('{razao}') ignorada: CNPJ vazio.")
                 continue
 
             if isinstance(raw_cnpj, bool):
                 ignoradas += 1
+                logger.warning(f"[IMPORTACAO] Linha {num_linha} ('{razao}') ignorada: CNPJ booleano.")
                 continue
             if isinstance(raw_cnpj, float):
                 if not raw_cnpj.is_integer():
                     ignoradas += 1
+                    logger.warning(
+                        f"[IMPORTACAO] Linha {num_linha} ('{razao}') ignorada: CNPJ decimal ({raw_cnpj})."
+                    )
                     continue
                 cnpj_str = str(int(raw_cnpj))
             elif isinstance(raw_cnpj, int):
@@ -68,10 +80,19 @@ def ler_empresas_de_xlsx(caminho: Path | str) -> tuple[list[tuple[str, str]], in
 
             try:
                 digitos_ok, _ = normalizar_cnpj(digitos)
-            except ValueError:
+            except ValueError as exc:
                 ignoradas += 1
+                logger.warning(f"[IMPORTACAO] Linha {num_linha} ('{razao}') ignorada: {exc}")
                 continue
 
+            if digitos_ok in cnpjs_vistos:
+                ignoradas += 1
+                logger.warning(
+                    f"[IMPORTACAO] Linha {num_linha} ('{razao}') ignorada: CNPJ {digitos_ok} duplicado na planilha."
+                )
+                continue
+
+            cnpjs_vistos.add(digitos_ok)
             registros.append((digitos_ok, razao))
 
         return registros, ignoradas

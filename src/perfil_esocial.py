@@ -5,6 +5,8 @@ from urllib.parse import urljoin
 
 from playwright.sync_api import BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
 
+from src.repositorio_sqlite import normalizar_cnpj
+
 logger = logging.getLogger("RoboESocial")
 
 # Seletores compartilhados de navegação e troca de perfil no portal eSocial
@@ -39,15 +41,6 @@ def verificar_govbr_indisponivel(page: Page) -> None:
         raise GovBrIndisponivelError(
             "Prezado usuário, no momento o sistema GOV.BR está indisponível."
         )
-
-
-def normalizar_cnpj(cnpj: str) -> tuple[str, str]:
-    """Valida e devolve o CNPJ em dois formatos: apenas dígitos e mascarado (XX.XXX.XXX/XXXX-XX)."""
-    digitos = re.sub(r"\D", "", str(cnpj or ""))
-    if len(digitos) != 14:
-        raise ValueError(f"CNPJ inválido: '{cnpj}'. Informe exatamente 14 dígitos.")
-    formatado = f"{digitos[:2]}.{digitos[2:5]}.{digitos[5:8]}/{digitos[8:12]}-{digitos[12:]}"
-    return digitos, formatado
 
 
 def coletar_erro_visivel(page: Page, seletores: tuple[str, ...]) -> str:

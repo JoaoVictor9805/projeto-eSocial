@@ -1,6 +1,6 @@
 import logging
 import re
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
@@ -22,6 +22,41 @@ SEL_DATA_FINAL = "#DataFinal"
 SEL_HORA_FINAL = "#HoraFinal"
 SEL_MINUTO_FINAL = "#MinutoFinal"
 SEL_BTN_SALVAR = "#btnSalvar"
+
+_REGEX_DATA_LIMITE = re.compile(
+    r"(?:at[ée]\s+a\s+)?data\s+limite\s+de\s+(\d{2}/\d{2}/\d{4})",
+    re.IGNORECASE,
+)
+
+
+class DataLimitePortalError(RuntimeError):
+    """Levantada quando o período solicitado excede a data limite exibida pelo portal eSocial."""
+
+    def __init__(self, data_limite: str, mensagem: str):
+        super().__init__(mensagem)
+        self.data_limite = data_limite
+
+
+def _extrair_data_limite_texto(texto: str) -> date | None:
+    """Extrai a data DD/MM/AAAA da mensagem 'As solicitações podem ser realizadas até a data limite de ...'."""
+    if not texto:
+        return None
+    m = _REGEX_DATA_LIMITE.search(" ".join(texto.split()))
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%d/%m/%Y").date()
+    except ValueError:
+        return None
+
+
+def obter_data_limite_portal(page: Page) -> date | None:
+    """Lê a data limite atual exibida na página de Solicitação do eSocial."""
+    try:
+        texto = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
+    except Exception:
+        return None
+    return _extrair_data_limite_texto(texto)
 
 
 def _validar_data_br(data_str: str) -> str:
@@ -67,11 +102,15 @@ def _capturar_numero_pedido_recem_criado(
     page: Page,
     dt_ini: str,
     dt_fim: str,
+    hora_ini: str | None = None,
+    hora_fim: str | None = None,
+    numeros_ja_conhecidos: set[str] | None = None,
     timeout_ms: int = 10000,
 ) -> str:
     """
     Após o redirecionamento para Consulta, dispara a consulta rápida e tenta capturar
-    o Número da Solicitação da linha mais recente compatível com o período enviado.
+    o Número da Solicitação mais recente compatível com o período enviado (ignorando
+    números já registrados anteriormente no lote).
     """
     try:
         btn_consultar = page.locator('input[type="submit"][value="Consultar"]')
@@ -84,22 +123,36 @@ def _capturar_numero_pedido_recem_criado(
             timeout=timeout_ms,
         )
 
+        conhecidos = sorted(numeros_ja_conhecidos or set())
         numero = page.evaluate(
             """
-            ([dtIni, dtFim]) => {
+            ([dtIni, dtFim, hIni, hFim, conhecidos]) => {
+                const conhecidosSet = new Set(conhecidos || []);
                 const linhas = document.querySelectorAll('#DataTables_Table_0 tbody tr');
+                const candidatos = [];
                 for (const tr of linhas) {
                     const tds = tr.querySelectorAll('td');
                     if (tds.length < 5) continue;
-                    const det = (tds[3].innerText || '');
+                    const num = (tds[0].innerText || '').trim();
+                    if (!num || conhecidosSet.has(num)) continue;
+                    const det = (tds[3].innerText || '').replace(/\\s+/g, ' ').trim();
                     if (det.includes(dtIni) && det.includes(dtFim)) {
-                        return (tds[0].innerText || '').trim();
+                        const bateHora = Boolean(hIni && hFim && det.includes(hIni) && det.includes(hFim));
+                        candidatos.push({ num, bateHora });
                     }
                 }
-                return '';
+                if (candidatos.length === 0) return '';
+                const comHora = candidatos.filter(c => c.bateHora);
+                const lista = comHora.length > 0 ? comHora : candidatos;
+                lista.sort((a, b) => {
+                    const na = parseInt(a.num.replace(/\\D/g, ''), 10) || 0;
+                    const nb = parseInt(b.num.replace(/\\D/g, ''), 10) || 0;
+                    return nb - na;
+                });
+                return lista[0].num;
             }
             """,
-            [dt_ini, dt_fim],
+            [dt_ini, dt_fim, hora_ini or "", hora_fim or "", conhecidos],
         )
         return str(numero or "").strip()
     except Exception:
@@ -114,6 +167,7 @@ def solicitar_todos_eventos_periodo(
     hora_fim: str | None = None,
     salvar: bool = True,
     capturar_numero_pedido: bool = True,
+    numeros_ja_conhecidos: set[str] | None = None,
     timeout_ms: int = 20000,
 ) -> dict[str, Any]:
     """
@@ -126,7 +180,17 @@ def solicitar_todos_eventos_periodo(
     """
     dt_ini = _validar_data_br(data_inicio)
     dt_fim = _validar_data_br(data_fim)
+    d_ini = datetime.strptime(dt_ini, "%d/%m/%Y").date()
+    d_fim = datetime.strptime(dt_fim, "%d/%m/%Y").date()
     mesmo_dia = dt_ini == dt_fim
+
+    data_limite = obter_data_limite_portal(page)
+    data_limite_str = data_limite.strftime("%d/%m/%Y") if data_limite else ""
+    if data_limite is not None and (d_ini > data_limite or d_fim > data_limite):
+        raise DataLimitePortalError(
+            data_limite_str,
+            f"Data informada ({dt_ini} a {dt_fim}) excede a data limite do portal ({data_limite_str}).",
+        )
 
     h_ini = m_ini = h_fim = m_fim = None
     if mesmo_dia:
@@ -172,6 +236,7 @@ def solicitar_todos_eventos_periodo(
             "salvo": False,
             "url_final": page.url,
             "mensagem": "Preenchido sem clicar em Salvar (modo simulação).",
+            "data_limite": data_limite_str,
         }
 
     btn_salvar = page.locator(SEL_BTN_SALVAR)
@@ -200,6 +265,14 @@ def solicitar_todos_eventos_periodo(
         (".validation-summary-errors", ".alert-danger", ".field-validation-error"),
     )
     if erro_form:
+        erro_norm = " ".join(erro_form.lower().split())
+        dt_erro = _extrair_data_limite_texto(erro_form) or data_limite
+        dt_erro_str = dt_erro.strftime("%d/%m/%Y") if dt_erro else data_limite_str
+        if any(
+            termo in erro_norm
+            for termo in ("data limite", "data inválida", "data invalida", "não pode ser superior", "maior que")
+        ) or (dt_erro is not None and (d_ini > dt_erro or d_fim > dt_erro)):
+            raise DataLimitePortalError(dt_erro_str, erro_form)
         raise RuntimeError(f"Erro retornado ao salvar solicitação: {erro_form}")
 
     texto_pos_envio = page.locator("body").inner_text()
@@ -221,6 +294,9 @@ def solicitar_todos_eventos_periodo(
             page=page,
             dt_ini=dt_ini,
             dt_fim=dt_fim,
+            hora_ini=f"{h_ini}:{m_ini}" if mesmo_dia else None,
+            hora_fim=f"{h_fim}:{m_fim}" if mesmo_dia else None,
+            numeros_ja_conhecidos=numeros_ja_conhecidos,
         )
 
     return {
@@ -228,4 +304,5 @@ def solicitar_todos_eventos_periodo(
         "url_final": page.url,
         "mensagem": msg_sucesso,
         "numero_solicitacao": numero_solicitacao,
+        "data_limite": data_limite_str,
     }
