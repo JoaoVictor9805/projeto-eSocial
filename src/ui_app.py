@@ -411,10 +411,10 @@ class AppESocial(ctk.CTk):
 
         # Card 2: Barra de progresso à esquerda + botões Executar e Cancelar à direita
         frame_exec_card = ctk.CTkFrame(v)
-        frame_exec_card.pack(fill="x", padx=8, pady=6)
+        frame_exec_card.pack(fill="x", padx=8, pady=(4, 3))
 
         frame_exec = ctk.CTkFrame(frame_exec_card, fg_color="transparent")
-        frame_exec.pack(fill="x", padx=12, pady=10)
+        frame_exec.pack(fill="x", padx=12, pady=6)
 
         linha_sup = ctk.CTkFrame(frame_exec, fg_color="transparent")
         linha_sup.pack(fill="x")
@@ -458,10 +458,10 @@ class AppESocial(ctk.CTk):
 
         # Card 3: Interruptor entre Configuração do Lote e Logs
         frame_sol_inf = ctk.CTkFrame(v)
-        frame_sol_inf.pack(fill="both", expand=True, padx=8, pady=(6, 8))
+        frame_sol_inf.pack(fill="both", expand=True, padx=8, pady=(3, 8))
 
         barra_visao = ctk.CTkFrame(frame_sol_inf, fg_color="transparent")
-        barra_visao.pack(fill="x", padx=12, pady=(10, 6))
+        barra_visao.pack(fill="x", padx=12, pady=(6, 4))
 
         self.seg_sol_visao = ctk.CTkSegmentedButton(
             barra_visao,
@@ -489,7 +489,7 @@ class AppESocial(ctk.CTk):
 
     def _construir_sol_config_conteudo(self, v: ctk.CTkFrame) -> None:
         frame_periodo = ctk.CTkFrame(v)
-        frame_periodo.pack(fill="x", padx=10, pady=(8, 8))
+        frame_periodo.pack(fill="x", padx=10, pady=(8, 16))
 
         topo_periodo = ctk.CTkFrame(frame_periodo, fg_color="transparent")
         topo_periodo.pack(fill="x", padx=12, pady=(8, 4))
@@ -543,7 +543,7 @@ class AppESocial(ctk.CTk):
         ).pack(side="right")
 
         frame_add = ctk.CTkFrame(v, fg_color="transparent")
-        frame_add.pack(fill="x", padx=10, pady=(4, 6))
+        frame_add.pack(fill="x", padx=10, pady=(4, 2))
 
         ctk.CTkLabel(frame_add, text="Adicionar CNPJ avulso:").pack(side="left")
         self.ent_novo_cnpj = ctk.CTkEntry(frame_add, width=180, placeholder_text="00.000.000/0000-00")
@@ -581,7 +581,7 @@ class AppESocial(ctk.CTk):
         ).pack(side="right", padx=(0, 12))
 
         card_empresas = ctk.CTkFrame(v, corner_radius=6)
-        card_empresas.pack(fill="both", expand=True, padx=10, pady=(4, 8))
+        card_empresas.pack(fill="both", expand=True, padx=10, pady=(2, 8))
 
         header_empresas = ctk.CTkFrame(card_empresas, fg_color="transparent")
         header_empresas.pack(side="top", fill="x", padx=10, pady=(6, 4))
@@ -1047,10 +1047,10 @@ class AppESocial(ctk.CTk):
 
         # Card de status/progresso à esquerda + botão Atualizar Lista à direita (padrão da aba Solicitação)
         frame_dl_exec_card = ctk.CTkFrame(v)
-        frame_dl_exec_card.pack(fill="x", padx=8, pady=6)
+        frame_dl_exec_card.pack(fill="x", padx=8, pady=(4, 3))
 
         frame_dl_exec = ctk.CTkFrame(frame_dl_exec_card, fg_color="transparent")
-        frame_dl_exec.pack(fill="x", padx=12, pady=10)
+        frame_dl_exec.pack(fill="x", padx=12, pady=6)
 
         linha_dl_sup = ctk.CTkFrame(frame_dl_exec, fg_color="transparent")
         linha_dl_sup.pack(fill="x")
@@ -1094,10 +1094,10 @@ class AppESocial(ctk.CTk):
 
         # Card inferior com interruptor entre Lotes Registrados e Logs
         frame_lotes_card = ctk.CTkFrame(v)
-        frame_lotes_card.pack(fill="both", expand=True, padx=8, pady=(6, 8))
+        frame_lotes_card.pack(fill="both", expand=True, padx=8, pady=(3, 8))
 
         barra_visao = ctk.CTkFrame(frame_lotes_card, fg_color="transparent")
-        barra_visao.pack(fill="x", padx=12, pady=(10, 6))
+        barra_visao.pack(fill="x", padx=12, pady=(6, 4))
 
         self.seg_dl_visao = ctk.CTkSegmentedButton(
             barra_visao,
@@ -1455,7 +1455,7 @@ class AppESocial(ctk.CTk):
             cor = ("gray20", "gray85")
         alvo.configure(text=mensagem, text_color=cor)
         if not alvo.winfo_ismapped():
-            alvo.pack(fill="x", pady=(6, 0))
+            alvo.pack(fill="x", pady=(3, 0))
 
     def _solicitar_cancelamento(self) -> None:
         self.cancelar_event.set()
