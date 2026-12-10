@@ -126,7 +126,7 @@ def _conectar_sessao_autenticada(
     if not res_login.sucesso:
         raise RuntimeError(f"Falha no login ({res_login.status}): {res_login.mensagem}")
 
-    playwright_mgr, browser, context, page = conectar_playwright_cdp(slow_mo_ms=500)
+    playwright_mgr, browser, context, page = conectar_playwright_cdp(slow_mo_ms=80)
     pagina = garantir_pagina_esocial(context, page)
     verificar_govbr_indisponivel(pagina)
     return playwright_mgr, browser, context, pagina
@@ -317,6 +317,7 @@ def executar_lote_solicitacoes(
                             numero_solicitacao=num_pedido,
                             detalhe_status=res.get("mensagem") or "Solicitação enviada.",
                             razao_social=razao,
+                            pedido_existente=bool(res.get("pedido_existente")),
                         )
                         _notificar(status_cb, msg_user)
                         tentativas_govbr = 0

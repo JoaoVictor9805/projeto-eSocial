@@ -129,11 +129,23 @@ class RepositorioESocial:
                     status TEXT NOT NULL DEFAULT 'Pendente',
                     detalhe_status TEXT NOT NULL DEFAULT '',
                     arquivo_baixado TEXT NOT NULL DEFAULT '',
+                    pedido_existente INTEGER NOT NULL DEFAULT 0,
                     atualizado_em TEXT NOT NULL,
                     FOREIGN KEY (lote_id) REFERENCES lotes(id) ON DELETE CASCADE
                 );
                 """
             )
+            colunas = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(lote_itens)").fetchall()
+            }
+            if "pedido_existente" not in colunas:
+                conn.execute(
+                    "ALTER TABLE lote_itens ADD COLUMN pedido_existente INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute(
+                    "UPDATE lote_itens SET pedido_existente = 1 WHERE LOWER(detalhe_status) LIKE '%já existente%'"
+                )
 
     @staticmethod
     def _executar_upsert_empresa(
@@ -257,6 +269,7 @@ class RepositorioESocial:
         numero_solicitacao: str = "",
         detalhe_status: str = "",
         razao_social: str = "",
+        pedido_existente: bool = False,
     ) -> None:
         """Atualiza o resultado da etapa de solicitação (e grava a razão social descoberta na Home)."""
         agora = _agora_iso()
@@ -274,6 +287,7 @@ class RepositorioESocial:
                         WHEN ? <> '' THEN ?
                         ELSE razao_social
                     END,
+                    pedido_existente = ?,
                     atualizado_em = ?
                 WHERE id = ?
                 """,
@@ -284,6 +298,7 @@ class RepositorioESocial:
                     detalhe_status,
                     razao_social,
                     razao_social,
+                    1 if pedido_existente else 0,
                     agora,
                     item_id,
                 ),
@@ -372,7 +387,7 @@ class RepositorioESocial:
         return [dict(r) for r in rows]
 
     def contar_pedidos_hoje_por_cnpj(self, cnpjs: list[str] | None = None) -> dict[str, int]:
-        """Conta pedidos registrados hoje por CNPJ (exclui cancelados e datas inválidas antes do envio)."""
+        """Conta pedidos novos registrados hoje por CNPJ (exclui cancelados, datas inválidas, erros e já existentes)."""
         hoje = datetime.now().strftime("%Y-%m-%d")
         with self._conectar() as conn:
             rows = conn.execute(
@@ -382,6 +397,9 @@ class RepositorioESocial:
                 JOIN lotes l ON l.id = i.lote_id
                 WHERE substr(l.criado_em, 1, 10) = ?
                   AND i.status NOT IN ('Cancelado', 'Data inválida')
+                  AND i.status NOT LIKE 'Erro%'
+                  AND COALESCE(i.pedido_existente, 0) = 0
+                  AND LOWER(COALESCE(i.detalhe_status, '')) NOT LIKE '%já existente%'
                 GROUP BY i.cnpj_digitos
                 """,
                 (hoje,),

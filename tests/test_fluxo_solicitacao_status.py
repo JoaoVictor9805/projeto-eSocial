@@ -270,6 +270,38 @@ class TestFluxoSolicitacaoStatus(unittest.TestCase):
             self.assertEqual(len(repo.obter_itens_lote(lote_recente)), 1)
             self.assertEqual([l["id"] for l in repo.listar_lotes_resumo()], [lote_recente])
 
+    def test_contar_pedidos_hoje_ignora_existentes_e_erros(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = RepositorioESocial(Path(tmp) / "contagem.db")
+            cnpj = "44880091000172"
+            lote_id = repo.criar_lote(
+                certificado="CERT",
+                itens=[
+                    {"cnpj": cnpj, "data_inicio": "01/01/2018", "data_fim": "31/01/2018"},
+                    {"cnpj": cnpj, "data_inicio": "01/02/2018", "data_fim": "28/02/2018"},
+                    {"cnpj": cnpj, "data_inicio": "01/03/2018", "data_fim": "31/03/2018"},
+                    {"cnpj": cnpj, "data_inicio": "01/04/2018", "data_fim": "30/04/2018"},
+                    {"cnpj": cnpj, "data_inicio": "01/05/2018", "data_fim": "31/05/2018"},
+                ],
+            )
+            itens = repo.obter_itens_lote(lote_id)
+            repo.atualizar_item_solicitacao(itens[0]["id"], "Solicitado", "101", "Solicitação enviada com sucesso.")
+            repo.atualizar_item_solicitacao(
+                itens[1]["id"],
+                "Solicitado",
+                "101",
+                "Pedido já existente localizado na consulta.",
+                pedido_existente=True,
+            )
+            # Mesmo após download sobrescrever detalhe_status, pedido_existente=1 continua excluído
+            repo.atualizar_item_download(itens[1]["id"], "Baixado", "Baixado em arquivo.zip", "arquivo.zip")
+            repo.atualizar_item_solicitacao(itens[2]["id"], "Erro na solicitação", "", "Timeout")
+            repo.atualizar_item_solicitacao(itens[3]["id"], "Data inválida", "", "Excede limite")
+            repo.atualizar_item_solicitacao(itens[4]["id"], "Cancelado", "", "Cancelado")
+
+            contagem = repo.contar_pedidos_hoje_por_cnpj([cnpj])
+            self.assertEqual(contagem[cnpj], 1)
+
 
 if __name__ == "__main__":
     unittest.main()
