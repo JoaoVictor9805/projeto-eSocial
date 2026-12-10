@@ -2,7 +2,7 @@ import re
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -197,6 +197,13 @@ class RepositorioESocial:
             rows = conn.execute(sql).fetchall()
         return [dict(r) for r in rows]
 
+    def remover_empresa(self, cnpj: str) -> bool:
+        """Remove uma empresa cadastrada da tabela `empresas` pelo CNPJ."""
+        digitos, _ = _normalizar_cnpj_basico(cnpj)
+        with self._conectar() as conn:
+            cur = conn.execute("DELETE FROM empresas WHERE cnpj_digitos = ?", (digitos,))
+            return cur.rowcount > 0
+
     def criar_lote(
         self,
         certificado: str,
@@ -335,10 +342,10 @@ class RepositorioESocial:
             l.ultima_consulta_em,
             l.pasta_destino,
             COUNT(i.id) AS total_itens,
-            SUM(CASE WHEN i.status = 'Baixado' THEN 1 ELSE 0 END) AS total_baixados,
+            SUM(CASE WHEN i.status = 'Baixado' OR COALESCE(i.arquivo_baixado, '') <> '' THEN 1 ELSE 0 END) AS total_baixados,
             SUM(CASE WHEN i.status LIKE 'Erro%' OR i.status = 'Data inválida' THEN 1 ELSE 0 END) AS total_erros,
-            SUM(CASE WHEN i.status NOT IN ('Baixado', 'Cancelado', 'Indisponível', 'Sem registros', 'Nenhum evento encontrado', 'Data inválida') AND i.status NOT LIKE 'Erro%' THEN 1 ELSE 0 END) AS total_pendentes,
-            SUM(CASE WHEN i.status NOT IN ({finais_sql}) THEN 1 ELSE 0 END) AS total_consultaveis
+            SUM(CASE WHEN COALESCE(i.arquivo_baixado, '') = '' AND i.status NOT IN ('Baixado', 'Cancelado', 'Indisponível', 'Sem registros', 'Nenhum evento encontrado', 'Data inválida') AND i.status NOT LIKE 'Erro%' THEN 1 ELSE 0 END) AS total_pendentes,
+            SUM(CASE WHEN COALESCE(i.arquivo_baixado, '') = '' AND i.status NOT IN ({finais_sql}) THEN 1 ELSE 0 END) AS total_consultaveis
         FROM lotes l
         LEFT JOIN lote_itens i ON i.lote_id = l.id
         GROUP BY l.id
@@ -347,6 +354,13 @@ class RepositorioESocial:
         with self._conectar() as conn:
             rows = conn.execute(sql).fetchall()
         return [dict(r) for r in rows]
+
+    def remover_empresa(self, cnpj: str) -> bool:
+        """Remove uma empresa cadastrada da tabela `empresas` pelo CNPJ."""
+        digitos, _ = _normalizar_cnpj_basico(cnpj)
+        with self._conectar() as conn:
+            cur = conn.execute("DELETE FROM empresas WHERE cnpj_digitos = ?", (digitos,))
+            return cur.rowcount > 0
 
     def obter_itens_lote(self, lote_id: int) -> list[dict[str, Any]]:
         """Retorna todos os itens de um lote específico na ordem de criação."""
@@ -408,4 +422,30 @@ class RepositorioESocial:
                 """,
                 [agora, *lotes_expirados, *ESTADOS_FINAIS_ITEM],
             )
+            return cur.rowcount
+
+    def atualizar_estimativa_disponibilidade(self, horas: int = 24) -> int:
+        """
+        Atualiza itens com status 'Solicitado' para 'Disponível (estimativa)' após `horas`
+        desde a solicitação (enquanto o item ainda não foi baixado ou expirado).
+        """
+        limite = (datetime.now() - timedelta(hours=horas)).strftime("%Y-%m-%d %H:%M:%S")
+        with self._conectar() as conn:
+            cur = conn.execute(
+                """
+                UPDATE lote_itens
+                SET status = 'Disponível (estimativa)'
+                WHERE status = 'Solicitado'
+                  AND COALESCE(arquivo_baixado, '') = ''
+                  AND atualizado_em <= ?
+                """,
+                (limite,),
+            )
+            return cur.rowcount
+
+    def limpar_lotes_antigos(self, dias: int = 30) -> int:
+        """Remove lotes criados há `dias` ou mais (e seus `lote_itens` via ON DELETE CASCADE)."""
+        limite = (datetime.now() - timedelta(days=dias)).strftime("%Y-%m-%d %H:%M:%S")
+        with self._conectar() as conn:
+            cur = conn.execute("DELETE FROM lotes WHERE criado_em <= ?", (limite,))
             return cur.rowcount

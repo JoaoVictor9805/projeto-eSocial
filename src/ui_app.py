@@ -12,6 +12,13 @@ import customtkinter as ctk
 
 from src.importacao_planilha import importar_empresas_planilha
 from src.login_govbr import CERTIFICADO_PADRAO, matar_processos_chrome_automacao
+from src.logs_app import (
+    GerenciadorLogs,
+    ModoLog,
+    RegistroLog,
+    UILogDevHandler,
+    traduzir_erro_usuario,
+)
 from src.orquestrador import (
     executar_consulta_lote_downloads,
     executar_lote_solicitacoes,
@@ -97,9 +104,11 @@ def _cor_status(status: str) -> str:
     s = (status or "").lower()
     if s == "baixado":
         return "#2e8b57"
-    if "indispon" in s or "nenhum evento" in s or "sem registros" in s:
+    if "estimativa" in s:
+        return "#17a2b8"
+    if "indispon" in s or "nenhum evento" in s or "sem registros" in s or "finalizado" in s:
         return "#6c757d"
-    if "disponível" in s:
+    if "disponível" in s or "disponivel" in s:
         return "#1f6aa5"
     if "erro" in s or "não localizado" in s or "cancelado" in s or "data inválida" in s:
         return "#c0392b"
@@ -107,42 +116,148 @@ def _cor_status(status: str) -> str:
 
 
 _SLOTS_DATA = (0, 1, 3, 4, 6, 7, 8, 9)
+_TEMPLATE_DATA = "__/__/____"
+_SLOTS_HORA = (0, 1, 3, 4)
+_TEMPLATE_HORA = "__:__"
 
 
-def _normalizar_buffer_data(texto_atual: str) -> list[str]:
-    """Constrói o template fixo DD/MM/AAAA (10 chars) mantendo sempre as barras '/'."""
+def _normalizar_data_especial(texto: str) -> str:
+    m_iso = re.fullmatch(r"\s*(\d{4})-(\d{2})-(\d{2})\s*", texto)
+    if m_iso:
+        return f"{m_iso.group(3)}{m_iso.group(2)}{m_iso.group(1)}"
+    return texto
+
+
+def _normalizar_hora_especial(texto: str) -> str:
+    m_hora = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\s*", texto)
+    if m_hora:
+        return f"{int(m_hora.group(1)):02d}{m_hora.group(2)}"
+    return texto
+
+
+def _normalizar_buffer_mascara(
+    texto_atual: str,
+    template: str,
+    slots: tuple[int, ...],
+    normalizar_especial: Callable[[str], str] | None = None,
+) -> list[str]:
+    """Constrói o template fixo mantendo sempre os separadores nos índices originais."""
     texto = str(texto_atual or "")
-    if len(texto) == 10 and texto[2] == "/" and texto[5] == "/":
+    tam = len(template)
+    separadores = [(i, ch) for i, ch in enumerate(template) if ch != "_"]
+    if len(texto) == tam and all(texto[i] == ch for i, ch in separadores):
         buf = list(texto)
-        for s in _SLOTS_DATA:
+        for s in slots:
             if not buf[s].isdigit():
                 buf[s] = "_"
         return buf
 
-    m_iso = re.fullmatch(r"\s*(\d{4})-(\d{2})-(\d{2})\s*", texto)
-    if m_iso:
-        digitos = f"{m_iso.group(3)}{m_iso.group(2)}{m_iso.group(1)}"
-    else:
-        digitos = "".join(ch for ch in texto if ch.isdigit())[:8]
+    texto_norm = normalizar_especial(texto) if normalizar_especial else texto
+    digitos = "".join(ch for ch in texto_norm if ch.isdigit())[: len(slots)]
 
-    buf = list("__/__/____")
+    buf = list(template)
     for idx_d, ch in enumerate(digitos):
-        buf[_SLOTS_DATA[idx_d]] = ch
+        buf[slots[idx_d]] = ch
     return buf
 
 
-def _proximo_slot_data(pos: int) -> int:
-    for s in _SLOTS_DATA:
+def _normalizar_buffer_data(texto_atual: str) -> list[str]:
+    """Constrói o template fixo DD/MM/AAAA (10 chars) mantendo sempre as barras '/'."""
+    return _normalizar_buffer_mascara(
+        texto_atual, _TEMPLATE_DATA, _SLOTS_DATA, _normalizar_data_especial
+    )
+
+
+def _normalizar_buffer_hora(texto_atual: str) -> list[str]:
+    """Constrói o template fixo HH:MM (5 chars) mantendo sempre os dois pontos ':'."""
+    return _normalizar_buffer_mascara(
+        texto_atual, _TEMPLATE_HORA, _SLOTS_HORA, _normalizar_hora_especial
+    )
+
+
+def _proximo_slot_mascara(pos: int, slots: tuple[int, ...], tamanho: int) -> int:
+    for s in slots:
         if s >= pos:
             return s
-    return 10
+    return tamanho
 
 
-def _anterior_slot_data(pos: int) -> int | None:
-    for s in reversed(_SLOTS_DATA):
+def _anterior_slot_mascara(pos: int, slots: tuple[int, ...]) -> int | None:
+    for s in reversed(slots):
         if s < pos:
             return s
     return None
+
+
+def _aplicar_edicao_mascara(
+    texto_atual: str,
+    acao: str,
+    idx: int,
+    template: str,
+    slots: tuple[int, ...],
+    sel_ini: int | None = None,
+    sel_fim: int | None = None,
+    char: str = "",
+    normalizar_especial: Callable[[str], str] | None = None,
+) -> tuple[str, int]:
+    """Aplica edição em campo mascarado preservando separadores fixos."""
+    tamanho = len(template)
+    buf = _normalizar_buffer_mascara(texto_atual, template, slots, normalizar_especial)
+    tem_sel = sel_ini is not None and sel_fim is not None and sel_ini != sel_fim
+
+    if acao == "insert":
+        texto_in = str(char or "")
+        if normalizar_especial:
+            texto_in = normalizar_especial(texto_in)
+        digitos_in = [ch for ch in texto_in if ch.isdigit()]
+        if not digitos_in:
+            return "".join(buf), idx
+        if tem_sel:
+            assert sel_ini is not None and sel_fim is not None
+            for s in slots:
+                if sel_ini <= s < sel_fim:
+                    buf[s] = "_"
+            pos = _proximo_slot_mascara(sel_ini, slots, tamanho)
+        elif len(digitos_in) == 1 and idx >= tamanho and "_" in buf:
+            pos = buf.index("_")
+        else:
+            pos = _proximo_slot_mascara(idx, slots, tamanho)
+
+        for d in digitos_in:
+            slot = _proximo_slot_mascara(pos, slots, tamanho)
+            if slot >= tamanho:
+                break
+            buf[slot] = d
+            pos = slot + 1
+        return "".join(buf), _proximo_slot_mascara(pos, slots, tamanho)
+
+    if acao == "backspace":
+        if tem_sel:
+            assert sel_ini is not None and sel_fim is not None
+            for s in slots:
+                if sel_ini <= s < sel_fim:
+                    buf[s] = "_"
+            return "".join(buf), _proximo_slot_mascara(sel_ini, slots, tamanho)
+        slot_ant = _anterior_slot_mascara(idx, slots)
+        if slot_ant is not None:
+            buf[slot_ant] = "_"
+            return "".join(buf), slot_ant
+        return "".join(buf), 0
+
+    if acao == "delete":
+        if tem_sel:
+            assert sel_ini is not None and sel_fim is not None
+            for s in slots:
+                if sel_ini <= s < sel_fim:
+                    buf[s] = "_"
+            return "".join(buf), _proximo_slot_mascara(sel_ini, slots, tamanho)
+        slot_prox = _proximo_slot_mascara(idx, slots, tamanho)
+        if slot_prox < tamanho:
+            buf[slot_prox] = "_"
+            return "".join(buf), slot_prox
+        return "".join(buf), tamanho
+
+    return "".join(buf), idx
 
 
 def _aplicar_edicao_mascara_data(
@@ -153,75 +268,57 @@ def _aplicar_edicao_mascara_data(
     sel_fim: int | None = None,
     char: str = "",
 ) -> tuple[str, int]:
-    """
-    Aplica edição em campo de data DD/MM/AAAA preservando as barras '/' nos índices 2 e 5.
-    Retorna `(novo_texto, nova_posicao_cursor)`.
-    """
-    buf = _normalizar_buffer_data(texto_atual)
-    tem_sel = sel_ini is not None and sel_fim is not None and sel_ini != sel_fim
-
-    if acao == "insert":
-        texto_in = str(char or "")
-        m_iso = re.fullmatch(r"\s*(\d{4})-(\d{2})-(\d{2})\s*", texto_in)
-        if m_iso:
-            texto_in = f"{m_iso.group(3)}{m_iso.group(2)}{m_iso.group(1)}"
-        digitos_in = [ch for ch in texto_in if ch.isdigit()]
-        if not digitos_in:
-            return "".join(buf), idx
-        if tem_sel:
-            assert sel_ini is not None and sel_fim is not None
-            for s in _SLOTS_DATA:
-                if sel_ini <= s < sel_fim:
-                    buf[s] = "_"
-            pos = _proximo_slot_data(sel_ini)
-        elif len(digitos_in) == 1 and idx >= 10 and "_" in buf:
-            pos = buf.index("_")
-        else:
-            pos = _proximo_slot_data(idx)
-
-        for d in digitos_in:
-            slot = _proximo_slot_data(pos)
-            if slot >= 10:
-                break
-            buf[slot] = d
-            pos = slot + 1
-        return "".join(buf), _proximo_slot_data(pos)
-
-    if acao == "backspace":
-        if tem_sel:
-            assert sel_ini is not None and sel_fim is not None
-            for s in _SLOTS_DATA:
-                if sel_ini <= s < sel_fim:
-                    buf[s] = "_"
-            return "".join(buf), _proximo_slot_data(sel_ini)
-        slot_ant = _anterior_slot_data(idx)
-        if slot_ant is not None:
-            buf[slot_ant] = "_"
-            return "".join(buf), slot_ant
-        return "".join(buf), 0
-
-    if acao == "delete":
-        if tem_sel:
-            assert sel_ini is not None and sel_fim is not None
-            for s in _SLOTS_DATA:
-                if sel_ini <= s < sel_fim:
-                    buf[s] = "_"
-            return "".join(buf), _proximo_slot_data(sel_ini)
-        slot_prox = _proximo_slot_data(idx)
-        if slot_prox < 10:
-            buf[slot_prox] = "_"
-            return "".join(buf), slot_prox
-        return "".join(buf), 10
-
-    return "".join(buf), idx
+    """Aplica edição em campo de data DD/MM/AAAA preservando as barras '/' nos índices 2 e 5."""
+    return _aplicar_edicao_mascara(
+        texto_atual=texto_atual,
+        acao=acao,
+        idx=idx,
+        template=_TEMPLATE_DATA,
+        slots=_SLOTS_DATA,
+        sel_ini=sel_ini,
+        sel_fim=sel_fim,
+        char=char,
+        normalizar_especial=_normalizar_data_especial,
+    )
 
 
-def _instalar_mascara_data(
+def _aplicar_edicao_mascara_hora(
+    texto_atual: str,
+    acao: str,
+    idx: int,
+    sel_ini: int | None = None,
+    sel_fim: int | None = None,
+    char: str = "",
+) -> tuple[str, int]:
+    """Aplica edição em campo de horário HH:MM preservando os dois pontos ':' no índice 2."""
+    return _aplicar_edicao_mascara(
+        texto_atual=texto_atual,
+        acao=acao,
+        idx=idx,
+        template=_TEMPLATE_HORA,
+        slots=_SLOTS_HORA,
+        sel_ini=sel_ini,
+        sel_fim=sel_fim,
+        char=char,
+        normalizar_especial=_normalizar_hora_especial,
+    )
+
+
+def _instalar_mascara(
     entry: ctk.CTkEntry,
+    template: str,
+    slots: tuple[int, ...],
+    normalizar_especial: Callable[[str], str] | None = None,
     on_change: Callable[[], None] | None = None,
 ) -> None:
-    """Instala máscara DD/MM/AAAA no CTkEntry impedindo a remoção das barras '/'."""
+    """Instala máscara fixa no CTkEntry impedindo a remoção dos separadores."""
     tk_ent = getattr(entry, "_entry", entry)
+
+    def _esta_desabilitado() -> bool:
+        try:
+            return str(entry.cget("state") or "normal") == "disabled"
+        except Exception:
+            return False
 
     def _ler_selecao() -> tuple[int | None, int | None]:
         try:
@@ -232,10 +329,22 @@ def _instalar_mascara_data(
         return None, None
 
     def _aplicar(acao: str, char: str = "") -> str:
+        if _esta_desabilitado():
+            return "break"
         atual = tk_ent.get()
         idx = int(tk_ent.index("insert"))
         sel_ini, sel_fim = _ler_selecao()
-        novo, novo_idx = _aplicar_edicao_mascara_data(atual, acao, idx, sel_ini, sel_fim, char)
+        novo, novo_idx = _aplicar_edicao_mascara(
+            atual,
+            acao,
+            idx,
+            template,
+            slots,
+            sel_ini,
+            sel_fim,
+            char,
+            normalizar_especial,
+        )
         tk_ent.delete(0, "end")
         tk_ent.insert(0, novo)
         tk_ent.icursor(novo_idx)
@@ -244,6 +353,8 @@ def _instalar_mascara_data(
         return "break"
 
     def _on_key(event: Any) -> str | None:
+        if _esta_desabilitado():
+            return "break"
         keysym = getattr(event, "keysym", "") or ""
         state = int(getattr(event, "state", 0) or 0)
         ctrl = bool(state & 0x4)
@@ -267,6 +378,8 @@ def _instalar_mascara_data(
         return "break"
 
     def _on_paste(_event: Any = None) -> str:
+        if _esta_desabilitado():
+            return "break"
         try:
             clip = tk_ent.clipboard_get()
         except Exception:
@@ -274,6 +387,8 @@ def _instalar_mascara_data(
         return _aplicar("insert", clip)
 
     def _on_cut(_event: Any = None) -> str:
+        if _esta_desabilitado():
+            return "break"
         sel_ini, sel_fim = _ler_selecao()
         if sel_ini is not None and sel_fim is not None and sel_ini != sel_fim:
             try:
@@ -286,8 +401,10 @@ def _instalar_mascara_data(
         return "break"
 
     def _on_focus_out(_event: Any = None) -> None:
+        if _esta_desabilitado():
+            return
         atual = tk_ent.get()
-        norm = "".join(_normalizar_buffer_data(atual))
+        norm = "".join(_normalizar_buffer_mascara(atual, template, slots, normalizar_especial))
         if norm != atual:
             tk_ent.delete(0, "end")
             tk_ent.insert(0, norm)
@@ -298,6 +415,76 @@ def _instalar_mascara_data(
     tk_ent.bind("<<Paste>>", _on_paste)
     tk_ent.bind("<<Cut>>", _on_cut)
     tk_ent.bind("<FocusOut>", _on_focus_out)
+
+
+def _instalar_mascara_data(
+    entry: ctk.CTkEntry,
+    on_change: Callable[[], None] | None = None,
+) -> None:
+    """Instala máscara DD/MM/AAAA no CTkEntry impedindo a remoção das barras '/'."""
+    _instalar_mascara(
+        entry,
+        _TEMPLATE_DATA,
+        _SLOTS_DATA,
+        normalizar_especial=_normalizar_data_especial,
+        on_change=on_change,
+    )
+
+
+def _instalar_mascara_hora(
+    entry: ctk.CTkEntry,
+    on_change: Callable[[], None] | None = None,
+) -> None:
+    """Instala máscara HH:MM no CTkEntry impedindo a remoção dos dois pontos ':'."""
+    _instalar_mascara(
+        entry,
+        _TEMPLATE_HORA,
+        _SLOTS_HORA,
+        normalizar_especial=_normalizar_hora_especial,
+        on_change=on_change,
+    )
+
+
+def _definir_texto_entry(entry: ctk.CTkEntry, valor: str) -> None:
+    """Atualiza o texto de um CTkEntry mesmo que esteja temporariamente desabilitado."""
+    estado_atual = str(entry.cget("state") or "normal")
+    if estado_atual == "disabled":
+        entry.configure(state="normal")
+    if entry.get() != valor:
+        entry.delete(0, "end")
+        entry.insert(0, valor)
+    if estado_atual == "disabled":
+        entry.configure(state="disabled")
+
+
+def _atualizar_estado_campos_horario(
+    ent_di: ctk.CTkEntry,
+    ent_df: ctk.CTkEntry,
+    ent_hi: ctk.CTkEntry,
+    ent_hf: ctk.CTkEntry,
+) -> None:
+    """Habilita horário apenas quando início e fim são a mesma data preenchida; caso contrário, desabilita com opacidade reduzida."""
+    dt_ini = ent_di.get().strip()
+    dt_fim = ent_df.get().strip()
+    mesmo_dia = bool(dt_ini) and "_" not in dt_ini and dt_ini == dt_fim
+
+    tema_entry = ctk.ThemeManager.theme["CTkEntry"]
+    if mesmo_dia:
+        cfg = {
+            "state": "normal",
+            "fg_color": tema_entry["fg_color"],
+            "border_color": tema_entry["border_color"],
+            "text_color": tema_entry["text_color"],
+        }
+    else:
+        cfg = {
+            "state": "disabled",
+            "fg_color": ("#EAECEF", "#26282A"),
+            "border_color": ("#C8CDD2", "#3E4246"),
+            "text_color": ("gray60", "gray45"),
+        }
+    ent_hi.configure(**cfg)
+    ent_hf.configure(**cfg)
 
 
 def _agrupar_itens_relatorio_por_empresa(itens: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -366,8 +553,28 @@ class AppESocial(ctk.CTk):
         self._pagina_atual: int = 1
         self._empresas_filtradas_atual: list[dict[str, Any]] = []
         self._busca_after_id: str | None = None
+        self._paginacao_after_id: str | None = None
+        self._todas_empresas_cache: list[dict[str, Any]] | None = None
+        self._pool_linhas_empresas: list[dict[str, Any]] = []
+        self._lbl_empresas_vazio: ctk.CTkLabel | None = None
         self._lote_selecionado_id: int | None = None
         self._dl_cards_lotes: dict[int, tuple[ctk.CTkFrame, ctk.CTkButton]] = {}
+        self._pool_cards_lotes: list[dict[str, Any]] = []
+        self._lbl_lotes_vazio: ctk.CTkLabel | None = None
+        self._relatorio_render_id: int = 0
+        self._relatorio_after_id: str | None = None
+        self._modo_log: ModoLog = "user"
+        self.gerenciador_logs = GerenciadorLogs()
+        self.gerenciador_logs.definir_callback(self._ao_receber_registro_log)
+        self._log_dev_handler = UILogDevHandler(self.gerenciador_logs, level=logging.DEBUG)
+        logger_app = logging.getLogger("RoboESocial")
+        if logger_app.level == logging.NOTSET or logger_app.level > logging.DEBUG:
+            logger_app.setLevel(logging.DEBUG)
+        logger_app.addHandler(self._log_dev_handler)
+
+        removidos = self.repo.limpar_lotes_antigos(30)
+        if removidos:
+            logger_app.info("[SQLITE] %s lote(s) com mais de 30 dias removido(s) automaticamente.", removidos)
 
         self._montar_ui()
         self._recarregar_lista_empresas()
@@ -388,6 +595,8 @@ class AppESocial(ctk.CTk):
     # TROCA DE SUBTELAS NO MESMO CONTAINER (SEM ABRIR JANELAS NOVAS)
     # ==================================================================
     def _mostrar_subtela_downloads(self, tela: ctk.CTkFrame) -> None:
+        if tela is not self.view_dl_relatorio:
+            self._cancelar_render_relatorio()
         for frame in (self.view_dl_principal, self.view_dl_relatorio):
             frame.pack_forget()
         tela.pack(fill="both", expand=True)
@@ -474,22 +683,35 @@ class AppESocial(ctk.CTk):
         self.frame_sol_config = ctk.CTkFrame(
             frame_sol_inf, fg_color=("gray81", "gray14"), corner_radius=8
         )
-        self.txt_log = ctk.CTkTextbox(frame_sol_inf, state="disabled")
+        self.frame_log_sol = ctk.CTkFrame(frame_sol_inf, fg_color="transparent")
+        self.txt_log = ctk.CTkTextbox(self.frame_log_sol, state="disabled")
+        self.txt_log.pack(fill="both", expand=True)
+
+        rodape_log_sol = ctk.CTkFrame(self.frame_log_sol, fg_color="transparent")
+        rodape_log_sol.pack(fill="x", pady=(4, 0))
+        self.lbl_modo_log_sol = self._criar_link_modo_log(rodape_log_sol)
+        self.lbl_modo_log_sol.pack(side="right")
 
         self._construir_sol_config_conteudo(self.frame_sol_config)
         self._alternar_visao_solicitacao("Configuração do Lote")
 
     def _alternar_visao_solicitacao(self, escolha: str) -> None:
         self.frame_sol_config.pack_forget()
-        self.txt_log.pack_forget()
+        self.frame_log_sol.pack_forget()
         if escolha == "Logs":
-            self.txt_log.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+            self.frame_log_sol.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         else:
             self.frame_sol_config.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
     def _construir_sol_config_conteudo(self, v: ctk.CTkFrame) -> None:
-        frame_periodo = ctk.CTkFrame(v)
-        frame_periodo.pack(fill="x", padx=10, pady=(8, 16))
+        frame_periodo = ctk.CTkFrame(
+            v,
+            fg_color=("gray90", "gray17"),
+            border_width=1,
+            border_color=("gray75", "gray26"),
+            corner_radius=8,
+        )
+        frame_periodo.pack(fill="x", padx=10, pady=(8, 12))
 
         topo_periodo = ctk.CTkFrame(frame_periodo, fg_color="transparent")
         topo_periodo.pack(fill="x", padx=12, pady=(8, 4))
@@ -514,24 +736,36 @@ class AppESocial(ctk.CTk):
         ctk.CTkLabel(linha_dt, text="Início:").pack(side="left")
         self.ent_cfg_dt_ini = ctk.CTkEntry(linha_dt, width=105)
         self.ent_cfg_dt_ini.insert(0, self.periodo_padrao.get("data_inicio") or "")
-        _instalar_mascara_data(self.ent_cfg_dt_ini)
         self.ent_cfg_dt_ini.pack(side="left", padx=(4, 12))
 
         ctk.CTkLabel(linha_dt, text="Fim:").pack(side="left")
         self.ent_cfg_dt_fim = ctk.CTkEntry(linha_dt, width=105)
         self.ent_cfg_dt_fim.insert(0, self.periodo_padrao.get("data_fim") or "")
-        _instalar_mascara_data(self.ent_cfg_dt_fim)
         self.ent_cfg_dt_fim.pack(side="left", padx=(4, 16))
 
         ctk.CTkLabel(linha_dt, text="Hora (se mesmo dia):").pack(side="left")
         self.ent_cfg_h_ini = ctk.CTkEntry(linha_dt, width=65)
         self.ent_cfg_h_ini.insert(0, self.periodo_padrao.get("hora_inicio") or "00:00")
+        _instalar_mascara_hora(self.ent_cfg_h_ini)
         self.ent_cfg_h_ini.pack(side="left", padx=(4, 4))
 
         ctk.CTkLabel(linha_dt, text="às").pack(side="left")
         self.ent_cfg_h_fim = ctk.CTkEntry(linha_dt, width=65)
         self.ent_cfg_h_fim.insert(0, self.periodo_padrao.get("hora_fim") or "23:50")
+        _instalar_mascara_hora(self.ent_cfg_h_fim)
         self.ent_cfg_h_fim.pack(side="left", padx=(4, 14))
+
+        def _atualizar_horario_padrao() -> None:
+            _atualizar_estado_campos_horario(
+                self.ent_cfg_dt_ini,
+                self.ent_cfg_dt_fim,
+                self.ent_cfg_h_ini,
+                self.ent_cfg_h_fim,
+            )
+
+        _instalar_mascara_data(self.ent_cfg_dt_ini, on_change=_atualizar_horario_padrao)
+        _instalar_mascara_data(self.ent_cfg_dt_fim, on_change=_atualizar_horario_padrao)
+        _atualizar_horario_padrao()
 
         ctk.CTkButton(
             linha_dt,
@@ -543,7 +777,7 @@ class AppESocial(ctk.CTk):
         ).pack(side="right")
 
         frame_add = ctk.CTkFrame(v, fg_color="transparent")
-        frame_add.pack(fill="x", padx=10, pady=(4, 2))
+        frame_add.pack(fill="x", padx=10, pady=(4, 7))
 
         ctk.CTkLabel(frame_add, text="Adicionar CNPJ avulso:").pack(side="left")
         self.ent_novo_cnpj = ctk.CTkEntry(frame_add, width=180, placeholder_text="00.000.000/0000-00")
@@ -580,7 +814,13 @@ class AppESocial(ctk.CTk):
             command=self._alternar_todos,
         ).pack(side="right", padx=(0, 12))
 
-        card_empresas = ctk.CTkFrame(v, corner_radius=6)
+        card_empresas = ctk.CTkFrame(
+            v,
+            fg_color=("gray90", "gray17"),
+            border_width=1,
+            border_color=("gray75", "gray26"),
+            corner_radius=8,
+        )
         card_empresas.pack(fill="both", expand=True, padx=10, pady=(2, 8))
 
         header_empresas = ctk.CTkFrame(card_empresas, fg_color="transparent")
@@ -658,13 +898,36 @@ class AppESocial(ctk.CTk):
         self._busca_after_id = None
         self._pagina_atual = 1
         self._preservar_rascunho_empresas()
-        self._recarregar_lista_empresas()
+        self._recarregar_lista_empresas(consultar_banco=False)
+
+    def _agendar_render_pagina_empresas(self) -> None:
+        if self._paginacao_after_id is not None:
+            try:
+                self.after_cancel(self._paginacao_after_id)
+            except Exception:
+                pass
+        self._paginacao_after_id = self.after(35, self._executar_render_pagina_empresas)
+
+    def _executar_render_pagina_empresas(self) -> None:
+        self._paginacao_after_id = None
+        self._recarregar_lista_empresas(consultar_banco=False)
+
+    def _atualizar_controles_paginacao(self, total_itens: int) -> int:
+        total_paginas = max(1, (total_itens + EMPRESAS_POR_PAGINA - 1) // EMPRESAS_POR_PAGINA)
+        self._pagina_atual = max(1, min(self._pagina_atual, total_paginas))
+        self.lbl_paginacao.configure(
+            text=f"Página {self._pagina_atual}/{total_paginas} ({total_itens} empresa(s))"
+        )
+        self.btn_pag_ant.configure(state="normal" if self._pagina_atual > 1 else "disabled")
+        self.btn_pag_prox.configure(state="normal" if self._pagina_atual < total_paginas else "disabled")
+        return total_paginas
 
     def _pagina_anterior(self) -> None:
         if self._pagina_atual > 1:
             self._preservar_rascunho_empresas()
             self._pagina_atual -= 1
-            self._recarregar_lista_empresas()
+            self._atualizar_controles_paginacao(len(self._empresas_filtradas_atual))
+            self._agendar_render_pagina_empresas()
 
     def _proxima_pagina(self) -> None:
         total_itens = len(self._empresas_filtradas_atual)
@@ -672,11 +935,12 @@ class AppESocial(ctk.CTk):
         if self._pagina_atual < total_paginas:
             self._preservar_rascunho_empresas()
             self._pagina_atual += 1
-            self._recarregar_lista_empresas()
+            self._atualizar_controles_paginacao(total_itens)
+            self._agendar_render_pagina_empresas()
 
     def _atualizar_lista_empresas_manual(self) -> None:
         self._preservar_rascunho_empresas()
-        self._recarregar_lista_empresas()
+        self._recarregar_lista_empresas(consultar_banco=True)
 
     @staticmethod
     def _filtrar_empresas(empresas: list[dict[str, Any]], termo: str) -> list[dict[str, Any]]:
@@ -695,43 +959,123 @@ class AppESocial(ctk.CTk):
                 filtradas.append(emp)
         return filtradas
 
-    def _recarregar_lista_empresas(self) -> None:
-        for widget in self.scroll_empresas.winfo_children():
-            widget.destroy()
+    def _obter_ou_criar_slot_empresa(self, idx: int) -> dict[str, Any]:
+        if idx < len(self._pool_linhas_empresas):
+            return self._pool_linhas_empresas[idx]
+
+        var = ctk.BooleanVar(value=False)
+        linha = ctk.CTkFrame(
+            self.scroll_empresas,
+            fg_color=("gray95", "gray22"),
+            border_width=1,
+            border_color=("gray78", "gray30"),
+            corner_radius=6,
+        )
+
+        chk = ctk.CTkCheckBox(
+            linha,
+            text="",
+            variable=var,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=0,
+            border_width=2,
+            fg_color="#6c757d",
+            hover_color="#5a6268",
+        )
+        chk.pack(side="left", padx=(8, 6), pady=6, fill="x", expand=True)
+
+        bloco_per = ctk.CTkFrame(linha, fg_color="transparent")
+        bloco_per.pack(side="right", padx=(4, 8), pady=4)
+
+        ctk.CTkLabel(bloco_per, text="Início:", font=ctk.CTkFont(size=11)).pack(side="left")
+        ent_di = ctk.CTkEntry(bloco_per, width=96, height=26)
+        ent_di.pack(side="left", padx=(3, 4))
+
+        ent_hi = ctk.CTkEntry(bloco_per, width=54, height=26)
+        ent_hi.pack(side="left", padx=(0, 8))
+
+        ctk.CTkLabel(bloco_per, text="Fim:", font=ctk.CTkFont(size=11)).pack(side="left")
+        ent_df = ctk.CTkEntry(bloco_per, width=96, height=26)
+        ent_df.pack(side="left", padx=(3, 4))
+
+        ent_hf = ctk.CTkEntry(bloco_per, width=54, height=26)
+        ent_hf.pack(side="left", padx=(0, 0))
+
+        btn_rem = ctk.CTkButton(
+            bloco_per,
+            text="×",
+            width=24,
+            height=24,
+            corner_radius=4,
+            fg_color="transparent",
+            hover_color="#c0392b",
+            text_color=("gray35", "gray70"),
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        btn_rem.pack(side="left", padx=(6, 0))
+
+        def _atualizar_horario_slot() -> None:
+            _atualizar_estado_campos_horario(ent_di, ent_df, ent_hi, ent_hf)
+
+        _instalar_mascara_data(ent_di, on_change=_atualizar_horario_slot)
+        _instalar_mascara_data(ent_df, on_change=_atualizar_horario_slot)
+        _instalar_mascara_hora(ent_hi)
+        _instalar_mascara_hora(ent_hf)
+
+        slot = {
+            "frame": linha,
+            "var": var,
+            "chk": chk,
+            "ent_di": ent_di,
+            "ent_hi": ent_hi,
+            "ent_df": ent_df,
+            "ent_hf": ent_hf,
+            "btn_rem": btn_rem,
+        }
+        self._pool_linhas_empresas.append(slot)
+        return slot
+
+    def _recarregar_lista_empresas(self, consultar_banco: bool = True) -> None:
+        if self._paginacao_after_id is not None:
+            try:
+                self.after_cancel(self._paginacao_after_id)
+            except Exception:
+                pass
+            self._paginacao_after_id = None
+
         self._cfg_campos_linha.clear()
         self._cfg_vars_check.clear()
         self._obter_data_limite_hoje()
 
-        todas_empresas = self.repo.listar_empresas()
+        if consultar_banco or self._todas_empresas_cache is None:
+            self._todas_empresas_cache = self.repo.listar_empresas()
+        todas_empresas = self._todas_empresas_cache
+
         termo_busca = self.ent_busca_empresa.get() if hasattr(self, "ent_busca_empresa") else ""
         empresas = self._filtrar_empresas(todas_empresas, termo_busca)
         self._empresas_filtradas_atual = empresas
 
-        total_itens = len(empresas)
-        total_paginas = max(1, (total_itens + EMPRESAS_POR_PAGINA - 1) // EMPRESAS_POR_PAGINA)
-        self._pagina_atual = max(1, min(self._pagina_atual, total_paginas))
+        self._atualizar_controles_paginacao(len(empresas))
 
-        self.lbl_paginacao.configure(
-            text=f"Página {self._pagina_atual}/{total_paginas} ({total_itens} empresa(s))"
-        )
-        self.btn_pag_ant.configure(state="normal" if self._pagina_atual > 1 else "disabled")
-        self.btn_pag_prox.configure(state="normal" if self._pagina_atual < total_paginas else "disabled")
+        if self._lbl_empresas_vazio is None:
+            self._lbl_empresas_vazio = ctk.CTkLabel(
+                self.scroll_empresas, text="", text_color="#888888"
+            )
 
-        if not todas_empresas:
-            ctk.CTkLabel(
-                self.scroll_empresas,
-                text="Nenhum CNPJ cadastrado ainda. Adicione um CNPJ acima para começar.",
-                text_color="#888888",
-            ).pack(pady=24)
+        if not todas_empresas or not empresas:
+            for slot in self._pool_linhas_empresas:
+                slot["frame"].pack_forget()
+            msg_vazio = (
+                "Nenhum CNPJ cadastrado ainda. Adicione um CNPJ acima para começar."
+                if not todas_empresas
+                else "Nenhuma empresa encontrada para a pesquisa informada."
+            )
+            self._lbl_empresas_vazio.configure(text=msg_vazio)
+            self._lbl_empresas_vazio.pack(pady=24)
             return
 
-        if not empresas:
-            ctk.CTkLabel(
-                self.scroll_empresas,
-                text="Nenhuma empresa encontrada para a pesquisa informada.",
-                text_color="#888888",
-            ).pack(pady=24)
-            return
+        self._lbl_empresas_vazio.pack_forget()
 
         inicio = (self._pagina_atual - 1) * EMPRESAS_POR_PAGINA
         pagina_empresas = empresas[inicio : inicio + EMPRESAS_POR_PAGINA]
@@ -741,62 +1085,47 @@ class AppESocial(ctk.CTk):
         padrao_h_ini = self.ent_cfg_h_ini.get().strip() or (self.periodo_padrao.get("hora_inicio") or "00:00")
         padrao_h_fim = self.ent_cfg_h_fim.get().strip() or (self.periodo_padrao.get("hora_fim") or "23:50")
 
-        for emp in pagina_empresas:
+        for idx, emp in enumerate(pagina_empresas):
+            slot = self._obter_ou_criar_slot_empresa(idx)
             cnpj_dig = emp["cnpj_digitos"]
             marcado = cnpj_dig in self._cfg_selecionados_temp
-            var = ctk.BooleanVar(value=marcado)
-            self._cfg_vars_check[cnpj_dig] = var
-
-            linha = ctk.CTkFrame(self.scroll_empresas)
-            linha.pack(fill="x", padx=4, pady=3)
+            slot["var"].set(marcado)
+            self._cfg_vars_check[cnpj_dig] = slot["var"]
 
             nome_exib = (
                 f"{emp['cnpj_formatado']} - {emp['razao_social']}"
                 if emp["razao_social"]
                 else emp["cnpj_formatado"]
             )
-            ctk.CTkCheckBox(
-                linha,
-                text=nome_exib,
-                variable=var,
-                checkbox_width=16,
-                checkbox_height=16,
-                corner_radius=0,
-                border_width=2,
-                fg_color="#6c757d",
-                hover_color="#5a6268",
-            ).pack(side="left", padx=(8, 6), pady=6, fill="x", expand=True)
+            slot["chk"].configure(text=nome_exib)
 
             rascunho = self._cfg_rascunho_linhas.get(cnpj_dig, {})
-            bloco_per = ctk.CTkFrame(linha, fg_color="transparent")
-            bloco_per.pack(side="right", padx=(4, 8), pady=4)
+            for ent, valor in (
+                (slot["ent_di"], rascunho.get("data_inicio", padrao_dt_ini)),
+                (slot["ent_hi"], rascunho.get("hora_inicio", padrao_h_ini)),
+                (slot["ent_df"], rascunho.get("data_fim", padrao_dt_fim)),
+                (slot["ent_hf"], rascunho.get("hora_fim", padrao_h_fim)),
+            ):
+                _definir_texto_entry(ent, valor)
+            _atualizar_estado_campos_horario(
+                slot["ent_di"], slot["ent_df"], slot["ent_hi"], slot["ent_hf"]
+            )
 
-            ctk.CTkLabel(bloco_per, text="Início:", font=ctk.CTkFont(size=11)).pack(side="left")
-            ent_di = ctk.CTkEntry(bloco_per, width=96, height=26)
-            ent_di.insert(0, rascunho.get("data_inicio", padrao_dt_ini))
-            ent_di.pack(side="left", padx=(3, 4))
-
-            ent_hi = ctk.CTkEntry(bloco_per, width=54, height=26)
-            ent_hi.insert(0, rascunho.get("hora_inicio", padrao_h_ini))
-            ent_hi.pack(side="left", padx=(0, 8))
-
-            ctk.CTkLabel(bloco_per, text="Fim:", font=ctk.CTkFont(size=11)).pack(side="left")
-            ent_df = ctk.CTkEntry(bloco_per, width=96, height=26)
-            ent_df.insert(0, rascunho.get("data_fim", padrao_dt_fim))
-            ent_df.pack(side="left", padx=(3, 4))
-
-            ent_hf = ctk.CTkEntry(bloco_per, width=54, height=26)
-            ent_hf.insert(0, rascunho.get("hora_fim", padrao_h_fim))
-            ent_hf.pack(side="left", padx=(0, 0))
-
+            slot["btn_rem"].configure(
+                command=lambda c=cnpj_dig, fmt=emp["cnpj_formatado"]: self._remover_empresa_lista(
+                    c, fmt
+                )
+            )
             self._cfg_campos_linha[cnpj_dig] = {
-                "data_inicio": ent_di,
-                "hora_inicio": ent_hi,
-                "data_fim": ent_df,
-                "hora_fim": ent_hf,
+                "data_inicio": slot["ent_di"],
+                "hora_inicio": slot["ent_hi"],
+                "data_fim": slot["ent_df"],
+                "hora_fim": slot["ent_hf"],
             }
-            _instalar_mascara_data(ent_di)
-            _instalar_mascara_data(ent_df)
+            slot["frame"].pack(fill="x", padx=4, pady=3)
+
+        for idx in range(len(pagina_empresas), len(self._pool_linhas_empresas)):
+            self._pool_linhas_empresas[idx]["frame"].pack_forget()
 
     def _obter_data_limite_hoje(self) -> date | None:
         if self._data_limite_portal is not None and self._data_limite_dia_ref == datetime.now().date():
@@ -850,8 +1179,13 @@ class AppESocial(ctk.CTk):
                 ("data_fim", padrao["data_fim"]),
                 ("hora_fim", padrao.get("hora_fim") or "23:50"),
             ):
-                campos[chave].delete(0, "end")
-                campos[chave].insert(0, valor)
+                _definir_texto_entry(campos[chave], valor)
+            _atualizar_estado_campos_horario(
+                campos["data_inicio"],
+                campos["data_fim"],
+                campos["hora_inicio"],
+                campos["hora_fim"],
+            )
 
         dl = self._obter_data_limite_hoje()
         if dl is not None and self._periodo_excede_limite_portal(
@@ -882,6 +1216,15 @@ class AppESocial(ctk.CTk):
         self._recarregar_lista_empresas()
         self._exibir_feedback("sol", f"CNPJ {cnpj_fmt} adicionado à lista.", "sucesso")
 
+    def _remover_empresa_lista(self, cnpj_dig: str, cnpj_fmt: str) -> None:
+        self._preservar_rascunho_empresas()
+        self._cfg_selecionados_temp.discard(cnpj_dig)
+        self._cfg_rascunho_linhas.pop(cnpj_dig, None)
+        self.selecionados.pop(cnpj_dig, None)
+        self.repo.remover_empresa(cnpj_dig)
+        self._recarregar_lista_empresas()
+        self._exibir_feedback("sol", f"CNPJ {cnpj_fmt} removido das empresas cadastradas.", "neutro")
+
     def _importar_planilha_xlsx(self) -> None:
         caminho = filedialog.askopenfilename(
             title="Selecionar planilha de empresas (.xlsx)",
@@ -892,42 +1235,30 @@ class AppESocial(ctk.CTk):
 
         self._preservar_rascunho_empresas()
 
-        class _LogImportHandler(logging.Handler):
-            def __init__(self, cb):
-                super().__init__(level=logging.WARNING)
-                self._cb = cb
-
-            def emit(self, record: logging.LogRecord) -> None:
-                msg_rec = record.getMessage()
-                if "[IMPORTACAO]" in msg_rec:
-                    self._cb(msg_rec)
-
-        logger_app = logging.getLogger("RoboESocial")
-        handler_imp = _LogImportHandler(self._logar)
-        logger_app.addHandler(handler_imp)
         try:
             total, ignoradas = importar_empresas_planilha(caminho, self.repo)
         except Exception as exc:
-            self._exibir_feedback("sol", f"Erro ao ler planilha: {exc}", "erro")
+            logging.getLogger("RoboESocial").exception("Erro ao importar planilha '%s': %s", caminho, exc)
+            msg_erro = traduzir_erro_usuario(exc, "a importação da planilha")
+            self._exibir_feedback("sol", msg_erro, "erro")
+            self._logar(msg_erro, etapa="IMPORTAÇÃO", nivel="ERRO")
             return
-        finally:
-            logger_app.removeHandler(handler_imp)
 
         if total == 0:
             msg = "Nenhuma empresa com CNPJ válido encontrada na planilha."
             if ignoradas:
-                msg += f" ({ignoradas} linha(s) ignorada(s))."
+                msg += f" ({ignoradas} linha(s) ignorada(s); detalhes no Log Dev)."
             self._exibir_feedback("sol", msg, "erro")
-            self._logar(msg)
+            self._logar(msg, etapa="IMPORTAÇÃO", nivel="AVISO")
             return
 
         self._recarregar_lista_empresas()
 
         msg = f"Planilha importada: {total} empresa(s) salva(s) na lista."
         if ignoradas:
-            msg += f" ({ignoradas} linha(s) ignorada(s); veja detalhes nos Logs)."
+            msg += f" ({ignoradas} linha(s) ignorada(s); detalhes no Log Dev)."
         self._exibir_feedback("sol", msg, "sucesso")
-        self._logar(msg)
+        self._logar(msg, etapa="IMPORTAÇÃO", nivel="OK")
 
     def _alternar_todos(self) -> None:
         marcar = self.var_todos.get()
@@ -1128,16 +1459,27 @@ class AppESocial(ctk.CTk):
             hover_color="#5a6268",
         ).pack(side="right", padx=(0, 12))
 
-        self.scroll_lotes = ctk.CTkScrollableFrame(frame_lotes_card)
+        self.scroll_lotes = ctk.CTkScrollableFrame(
+            frame_lotes_card,
+            fg_color=("gray81", "gray14"),
+            corner_radius=8,
+        )
         self.scroll_lotes.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
-        self.txt_log_dl = ctk.CTkTextbox(frame_lotes_card, state="disabled")
+        self.frame_log_dl = ctk.CTkFrame(frame_lotes_card, fg_color="transparent")
+        self.txt_log_dl = ctk.CTkTextbox(self.frame_log_dl, state="disabled")
+        self.txt_log_dl.pack(fill="both", expand=True)
+
+        rodape_log_dl = ctk.CTkFrame(self.frame_log_dl, fg_color="transparent")
+        rodape_log_dl.pack(fill="x", pady=(4, 0))
+        self.lbl_modo_log_dl = self._criar_link_modo_log(rodape_log_dl)
+        self.lbl_modo_log_dl.pack(side="right")
 
     def _alternar_visao_downloads(self, escolha: str) -> None:
         self.scroll_lotes.pack_forget()
-        self.txt_log_dl.pack_forget()
+        self.frame_log_dl.pack_forget()
         if escolha == "Logs":
-            self.txt_log_dl.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+            self.frame_log_dl.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         else:
             self.scroll_lotes.pack(fill="both", expand=True, padx=12, pady=(0, 10))
 
@@ -1163,7 +1505,11 @@ class AppESocial(ctk.CTk):
         self.lbl_rel_sub = ctk.CTkLabel(cab, text="", anchor="w", justify="left")
         self.lbl_rel_sub.pack(fill="x", padx=12, pady=8)
 
-        self.scroll_relatorio = ctk.CTkScrollableFrame(v, label_text="Status por Empresa / Solicitação")
+        self.scroll_relatorio = ctk.CTkScrollableFrame(
+            v,
+            label_text="Status por Empresa / Solicitação",
+            fg_color=("gray81", "gray14"),
+        )
         self.scroll_relatorio.pack(fill="both", expand=True, padx=8, pady=(2, 8))
 
     def _escolher_pasta(self) -> None:
@@ -1172,12 +1518,58 @@ class AppESocial(ctk.CTk):
             self.ent_pasta.delete(0, "end")
             self.ent_pasta.insert(0, escolhida)
 
+    def _obter_ou_criar_card_lote(self, idx: int) -> dict[str, Any]:
+        if idx < len(self._pool_cards_lotes):
+            return self._pool_cards_lotes[idx]
+
+        card = ctk.CTkFrame(
+            self.scroll_lotes,
+            fg_color=("gray95", "gray22"),
+            border_width=1,
+            border_color=("gray78", "gray30"),
+            corner_radius=8,
+        )
+
+        esq = ctk.CTkFrame(card, fg_color="transparent")
+        esq.pack(side="left", fill="both", expand=True, padx=12, pady=8)
+
+        lbl_titulo = ctk.CTkLabel(
+            esq, text="", font=ctk.CTkFont(size=13, weight="bold"), anchor="w"
+        )
+        lbl_titulo.pack(fill="x")
+
+        lbl_resumo = ctk.CTkLabel(esq, text="", justify="left", anchor="w")
+        lbl_resumo.pack(fill="x", pady=(2, 0))
+
+        dir_btns = ctk.CTkFrame(card, fg_color="transparent")
+        dir_btns.pack(side="right", padx=12, pady=8)
+
+        btn_sel = ctk.CTkButton(dir_btns, text="Selecionar", width=140)
+        btn_sel.pack(pady=(0, 4))
+
+        btn_rel = ctk.CTkButton(
+            dir_btns,
+            text="Ver Relatório",
+            width=140,
+            fg_color="#495057",
+        )
+        btn_rel.pack()
+
+        slot = {
+            "card": card,
+            "lbl_titulo": lbl_titulo,
+            "lbl_resumo": lbl_resumo,
+            "btn_sel": btn_sel,
+            "btn_rel": btn_rel,
+        }
+        self._pool_cards_lotes.append(slot)
+        return slot
+
     def _recarregar_cards_downloads(self) -> None:
-        for widget in self.scroll_lotes.winfo_children():
-            widget.destroy()
         self._dl_cards_lotes.clear()
 
         self.repo.expirar_lotes_antigos(DIAS_EXPIRACAO_LOTE)
+        self.repo.atualizar_estimativa_disponibilidade(24)
         lotes = self.repo.listar_lotes_resumo()
         hoje = datetime.now().date()
         dias_por_lote: dict[int, int] = {}
@@ -1201,36 +1593,32 @@ class AppESocial(ctk.CTk):
         if self._lote_selecionado_id not in lotes_validos:
             self._lote_selecionado_id = None
 
-        if not lotes:
-            ctk.CTkLabel(
+        if self._lbl_lotes_vazio is None:
+            self._lbl_lotes_vazio = ctk.CTkLabel(
                 self.scroll_lotes,
                 text="Nenhum lote registrado ainda. Execute uma solicitação na aba 'Solicitação'.",
                 text_color="#888888",
-            ).pack(pady=30)
-            return
-
-        for lote in lotes:
-            lid = lote["id"]
-            card = ctk.CTkFrame(self.scroll_lotes)
-            card.pack(fill="x", padx=4, pady=5)
-
-            esq = ctk.CTkFrame(card, fg_color="transparent")
-            esq.pack(side="left", fill="both", expand=True, padx=12, pady=8)
-
-            titulo = f"Lote #{lid}  |  {lote['criado_em']}  |  {lote['total_itens']} empresa(s)"
-            ctk.CTkLabel(esq, text=titulo, font=ctk.CTkFont(size=13, weight="bold"), anchor="w").pack(
-                fill="x"
             )
 
+        if not lotes:
+            for slot in self._pool_cards_lotes:
+                slot["card"].pack_forget()
+            self._lbl_lotes_vazio.pack(pady=30)
+            return
+
+        self._lbl_lotes_vazio.pack_forget()
+
+        for idx, lote in enumerate(lotes):
+            slot = self._obter_ou_criar_card_lote(idx)
+            lid = lote["id"]
+            titulo = f"Lote #{lid}  |  {lote['criado_em']}  |  {lote['total_itens']} empresa(s)"
             resumo = (
                 f"Baixados: {lote['total_baixados']}  |  Pendentes/Outros: {lote['total_pendentes']}  |  "
                 f"Erros: {lote['total_erros']}\n"
                 f"Última consulta: {lote['ultima_consulta_em'] or 'Nunca consultado'}"
             )
-            ctk.CTkLabel(esq, text=resumo, justify="left", anchor="w").pack(fill="x", pady=(2, 0))
-
-            dir_btns = ctk.CTkFrame(card, fg_color="transparent")
-            dir_btns.pack(side="right", padx=12, pady=8)
+            slot["lbl_titulo"].configure(text=titulo)
+            slot["lbl_resumo"].configure(text=resumo)
 
             dias_lote = dias_por_lote.get(lid, 0)
             expirado = dias_lote >= DIAS_EXPIRACAO_LOTE
@@ -1250,24 +1638,20 @@ class AppESocial(ctk.CTk):
                 texto_btn = "Finalizado"
             else:
                 texto_btn = "Selecionar"
-            btn_sel = ctk.CTkButton(
-                dir_btns,
+
+            slot["btn_sel"].configure(
                 text=texto_btn,
-                width=140,
                 state="disabled" if bloqueado else "normal",
                 command=lambda lote_id=lid: self._selecionar_lote(lote_id),
             )
-            btn_sel.pack(pady=(0, 4))
-            ctk.CTkButton(
-                dir_btns,
-                text="Ver Relatório",
-                width=140,
-                fg_color="#495057",
-                command=lambda l=lote: self._abrir_relatorio_lote(l),
-            ).pack()
+            slot["btn_rel"].configure(command=lambda l=lote: self._abrir_relatorio_lote(l))
+            slot["card"].pack(fill="x", padx=4, pady=5)
 
             if not bloqueado:
-                self._dl_cards_lotes[lid] = (card, btn_sel)
+                self._dl_cards_lotes[lid] = (slot["card"], slot["btn_sel"])
+
+        for idx in range(len(lotes), len(self._pool_cards_lotes)):
+            self._pool_cards_lotes[idx]["card"].pack_forget()
 
         self._atualizar_destaque_lotes()
 
@@ -1289,8 +1673,9 @@ class AppESocial(ctk.CTk):
                 )
             else:
                 card.configure(
-                    border_width=0,
-                    fg_color=ctk.ThemeManager.theme["CTkFrame"]["fg_color"],
+                    border_width=1,
+                    border_color=("gray78", "gray30"),
+                    fg_color=("gray95", "gray22"),
                 )
                 btn_sel.configure(
                     text="Selecionar",
@@ -1306,7 +1691,85 @@ class AppESocial(ctk.CTk):
             return
         self._iniciar_consulta_lote(self._lote_selecionado_id)
 
+    def _cancelar_render_relatorio(self) -> None:
+        self._relatorio_render_id += 1
+        if self._relatorio_after_id is not None:
+            try:
+                self.after_cancel(self._relatorio_after_id)
+            except Exception:
+                pass
+            self._relatorio_after_id = None
+
+    def _renderizar_item_relatorio(
+        self, card: ctk.CTkFrame, it: dict[str, Any], ultimo: bool
+    ) -> None:
+        pad_b = 10 if ultimo else 6
+        bloco_per = ctk.CTkFrame(
+            card,
+            fg_color=("gray95", "gray22"),
+            border_width=1,
+            border_color=("gray78", "gray30"),
+            corner_radius=6,
+        )
+        bloco_per.pack(fill="x", padx=12, pady=(0, pad_b))
+
+        topo = ctk.CTkFrame(bloco_per, fg_color="transparent")
+        topo.pack(fill="x", padx=8, pady=(5, 2))
+
+        periodo_txt = f"{it['data_inicio']} - {it['data_fim']}"
+        if it.get("hora_inicio"):
+            periodo_txt += f" ({it['hora_inicio']} - {it['hora_fim']})"
+
+        pedido_txt = it["numero_solicitacao"] or "—"
+        ctk.CTkLabel(
+            topo,
+            text=f"Período: {periodo_txt}   |   Pedido: {pedido_txt}",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(side="left")
+
+        bloco_tags = ctk.CTkFrame(topo, fg_color="transparent")
+        bloco_tags.pack(side="right")
+
+        ctk.CTkLabel(
+            bloco_tags,
+            text=it["status"],
+            text_color="white",
+            fg_color=_cor_status(it["status"]),
+            font=ctk.CTkFont(size=11),
+            height=22,
+            corner_radius=5,
+            padx=8,
+            pady=1,
+        ).pack(side="left")
+
+        tem_arquivo = bool(str(it.get("arquivo_baixado") or "").strip())
+        if tem_arquivo and it["status"] != "Baixado":
+            ctk.CTkLabel(
+                bloco_tags,
+                text="Baixado",
+                text_color="white",
+                fg_color="#2e8b57",
+                font=ctk.CTkFont(size=11),
+                height=22,
+                corner_radius=5,
+                padx=8,
+                pady=1,
+            ).pack(side="left", padx=(5, 0))
+
+        extras: list[str] = []
+        if it.get("detalhe_status"):
+            extras.append(f"Detalhe: {it['detalhe_status']}")
+        if it.get("arquivo_baixado"):
+            extras.append(f"Arquivo: {it['arquivo_baixado']}")
+        if extras:
+            ctk.CTkLabel(bloco_per, text="\n".join(extras), justify="left", anchor="w").pack(
+                fill="x", padx=8, pady=(0, 6)
+            )
+
     def _abrir_relatorio_lote(self, lote: dict[str, Any]) -> None:
+        self._cancelar_render_relatorio()
+        render_id = self._relatorio_render_id
+
         self.lbl_rel_titulo.configure(text=f"Relatório do Lote #{lote['id']}")
         self.lbl_rel_sub.configure(
             text=(
@@ -1319,68 +1782,65 @@ class AppESocial(ctk.CTk):
         for widget in self.scroll_relatorio.winfo_children():
             widget.destroy()
 
+        self._mostrar_subtela_downloads(self.view_dl_relatorio)
+
+        self.repo.expirar_lotes_antigos(DIAS_EXPIRACAO_LOTE)
+        self.repo.atualizar_estimativa_disponibilidade(24)
         itens = self.repo.obter_itens_lote(lote["id"])
         grupos = _agrupar_itens_relatorio_por_empresa(itens)
-        for grupo in grupos:
-            card = ctk.CTkFrame(self.scroll_relatorio)
-            card.pack(fill="x", padx=4, pady=5)
 
-            cab_emp = ctk.CTkFrame(card, fg_color="transparent")
-            cab_emp.pack(fill="x", padx=10, pady=(8, 4))
+        fila_render: list[tuple[ctk.CTkFrame, dict[str, Any], bool]] = []
+        for grupo in grupos:
+            card = ctk.CTkFrame(
+                self.scroll_relatorio,
+                fg_color=("gray90", "gray17"),
+                border_width=1,
+                border_color=("gray75", "gray26"),
+                corner_radius=8,
+            )
+            card.pack(fill="x", padx=6, pady=6)
+
+            cab_emp = ctk.CTkFrame(card, fg_color=("gray84", "gray21"), corner_radius=6)
+            cab_emp.pack(fill="x", padx=10, pady=(10, 8))
 
             titulo_emp = (
                 f"{grupo['razao_social']} ({grupo['cnpj_formatado']})"
                 if grupo["razao_social"]
                 else grupo["cnpj_formatado"]
             )
-            ctk.CTkLabel(cab_emp, text=titulo_emp, font=ctk.CTkFont(size=13, weight="bold")).pack(
-                side="left"
-            )
+            ctk.CTkLabel(
+                cab_emp, text=titulo_emp, font=ctk.CTkFont(size=13, weight="bold")
+            ).pack(side="left", padx=10, pady=6)
             ctk.CTkLabel(
                 cab_emp,
                 text=f"{len(grupo['itens'])} período(s)",
                 font=ctk.CTkFont(size=11),
                 text_color=("gray35", "gray75"),
-            ).pack(side="right")
+            ).pack(side="right", padx=10, pady=6)
 
-            for it in grupo["itens"]:
-                bloco_per = ctk.CTkFrame(card, fg_color=("gray86", "gray17"), corner_radius=6)
-                bloco_per.pack(fill="x", padx=10, pady=(0, 6))
+            total_grupo = len(grupo["itens"])
+            for idx_it, it in enumerate(grupo["itens"]):
+                fila_render.append((card, it, idx_it == total_grupo - 1))
 
-                topo = ctk.CTkFrame(bloco_per, fg_color="transparent")
-                topo.pack(fill="x", padx=8, pady=(5, 2))
+        if not fila_render:
+            return
 
-                periodo_txt = f"{it['data_inicio']} - {it['data_fim']}"
-                if it.get("hora_inicio"):
-                    periodo_txt += f" ({it['hora_inicio']} - {it['hora_fim']})"
+        # Renderiza o primeiro lote imediatamente e o restante em blocos para não travar a UI
+        tamanho_bloco = 15
 
-                pedido_txt = it["numero_solicitacao"] or "—"
-                ctk.CTkLabel(
-                    topo,
-                    text=f"Período: {periodo_txt}   |   Pedido: {pedido_txt}",
-                    font=ctk.CTkFont(size=12, weight="bold"),
-                ).pack(side="left")
-                ctk.CTkLabel(
-                    topo,
-                    text=it["status"],
-                    text_color="white",
-                    fg_color=_cor_status(it["status"]),
-                    corner_radius=6,
-                    padx=8,
-                    pady=2,
-                ).pack(side="right")
+        def _render_proximo_bloco(pos: int = 0) -> None:
+            if self._fechando or render_id != self._relatorio_render_id:
+                return
+            self._relatorio_after_id = None
+            fim = min(pos + tamanho_bloco, len(fila_render))
+            for card_ref, item_ref, eh_ultimo in fila_render[pos:fim]:
+                if not card_ref.winfo_exists():
+                    return
+                self._renderizar_item_relatorio(card_ref, item_ref, eh_ultimo)
+            if fim < len(fila_render):
+                self._relatorio_after_id = self.after(1, lambda p=fim: _render_proximo_bloco(p))
 
-                extras: list[str] = []
-                if it.get("detalhe_status"):
-                    extras.append(f"Detalhe: {it['detalhe_status']}")
-                if it.get("arquivo_baixado"):
-                    extras.append(f"Arquivo: {it['arquivo_baixado']}")
-                if extras:
-                    ctk.CTkLabel(bloco_per, text="\n".join(extras), justify="left", anchor="w").pack(
-                        fill="x", padx=8, pady=(0, 6)
-                    )
-
-        self._mostrar_subtela_downloads(self.view_dl_relatorio)
+        _render_proximo_bloco(0)
 
     # ==================================================================
     # EXECUÇÃO ASSÍNCRONA (THREAD) + LOG THREAD-SAFE + FECHAMENTO SEGURO
@@ -1398,12 +1858,20 @@ class AppESocial(ctk.CTk):
         """Sinaliza cancelamento e encerra o Chrome da automação caso a janela seja fechada."""
         self._fechando = True
         self.cancelar_event.set()
-        if self._busca_after_id is not None:
-            try:
-                self.after_cancel(self._busca_after_id)
-            except Exception:
-                pass
-            self._busca_after_id = None
+        self.gerenciador_logs.definir_callback(None)
+        try:
+            logging.getLogger("RoboESocial").removeHandler(self._log_dev_handler)
+        except Exception:
+            pass
+        self._cancelar_render_relatorio()
+        for attr in ("_busca_after_id", "_paginacao_after_id"):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         if self.em_execucao:
             try:
                 matar_processos_chrome_automacao()
@@ -1414,10 +1882,43 @@ class AppESocial(ctk.CTk):
         except Exception:
             pass
 
-    def _logar(self, msg: str) -> None:
+    def _criar_link_modo_log(self, parent: ctk.CTkFrame) -> ctk.CTkLabel:
+        lbl = ctk.CTkLabel(
+            parent,
+            text="Log User",
+            text_color="#4ea8de",
+            font=ctk.CTkFont(size=11, underline=True),
+            cursor="hand2",
+        )
+        lbl.bind("<Button-1>", lambda _evt: self._alternar_modo_log())
+        return lbl
+
+    def _alternar_modo_log(self) -> None:
+        self._modo_log = "dev" if self._modo_log == "user" else "user"
+        if self._modo_log == "dev":
+            texto, cor = "Log Dev", "#f39c12"
+        else:
+            texto, cor = "Log User", "#4ea8de"
+
+        for lbl in (self.lbl_modo_log_sol, self.lbl_modo_log_dl):
+            lbl.configure(text=texto, text_color=cor)
+        self._recarregar_caixas_log()
+
+    def _recarregar_caixas_log(self) -> None:
+        conteudo = self.gerenciador_logs.renderizar_texto(self._modo_log)
+        for caixa in (self.txt_log, self.txt_log_dl):
+            caixa.configure(state="normal")
+            caixa.delete("1.0", "end")
+            if conteudo:
+                caixa.insert("end", conteudo)
+                caixa.see("end")
+            caixa.configure(state="disabled")
+
+    def _ao_receber_registro_log(self, registro: RegistroLog) -> None:
         def _append() -> None:
-            hora = datetime.now().strftime("%H:%M:%S")
-            linha = f"[{hora}] {msg}\n"
+            if not registro.visivel_em(self._modo_log):
+                return
+            linha = registro.formatar(self._modo_log) + "\n"
             for caixa in (self.txt_log, self.txt_log_dl):
                 caixa.configure(state="normal")
                 caixa.insert("end", linha)
@@ -1425,6 +1926,9 @@ class AppESocial(ctk.CTk):
                 caixa.configure(state="disabled")
 
         self._agendar_ui(_append)
+
+    def _logar(self, msg: str, etapa: str = "", nivel: str = "") -> None:
+        self.gerenciador_logs.registrar_usuario(msg, etapa=etapa, nivel=nivel)
 
     def _definir_estado_execucao(self, rodando: bool) -> None:
         self.em_execucao = rodando
@@ -1548,8 +2052,9 @@ class AppESocial(ctk.CTk):
                         ),
                     )
             except GovBrIndisponivelError as exc:
-                msg_indisp = f"eSocial indisponível: {exc}"
-                self._logar(msg_indisp)
+                logging.getLogger("RoboESocial").warning("eSocial indisponível nas solicitações: %s", exc)
+                msg_indisp = traduzir_erro_usuario(exc)
+                self._logar(msg_indisp, etapa="PORTAL", nivel="ERRO")
                 self._agendar_ui(
                     lambda m=msg_indisp: (
                         self.lbl_status_sol.configure(text="eSocial indisponível."),
@@ -1557,11 +2062,13 @@ class AppESocial(ctk.CTk):
                     ),
                 )
             except Exception as exc:
-                self._logar(f"ERRO: {exc}")
+                logging.getLogger("RoboESocial").exception("Erro inesperado no lote de solicitações: %s", exc)
+                msg_erro = traduzir_erro_usuario(exc, "a execução das solicitações")
+                self._logar(msg_erro, etapa="SOLICITAÇÃO", nivel="ERRO")
                 self._agendar_ui(
-                    lambda err=str(exc): (
+                    lambda err=msg_erro: (
                         self.lbl_status_sol.configure(text="Falha na execução."),
-                        self._exibir_feedback("sol", f"Erro na execução: {err}", "erro"),
+                        self._exibir_feedback("sol", err, "erro"),
                     ),
                 )
             finally:
@@ -1621,8 +2128,11 @@ class AppESocial(ctk.CTk):
                 else:
                     self._agendar_ui(lambda msg=msg_fim: self._exibir_feedback("dl", msg, "sucesso"))
             except GovBrIndisponivelError as exc:
-                msg_indisp = f"eSocial indisponível: {exc}"
-                self._logar(msg_indisp)
+                logging.getLogger("RoboESocial").warning(
+                    "eSocial indisponível na consulta do Lote #%s: %s", lote_id, exc
+                )
+                msg_indisp = traduzir_erro_usuario(exc)
+                self._logar(msg_indisp, etapa="PORTAL", nivel="ERRO")
                 self._agendar_ui(
                     lambda m=msg_indisp: (
                         self.lbl_status_dl.configure(text="eSocial indisponível."),
@@ -1630,11 +2140,15 @@ class AppESocial(ctk.CTk):
                     ),
                 )
             except Exception as exc:
-                self._logar(f"ERRO na consulta do Lote #{lote_id}: {exc}")
+                logging.getLogger("RoboESocial").exception(
+                    "Erro inesperado na consulta do Lote #%s: %s", lote_id, exc
+                )
+                msg_erro = traduzir_erro_usuario(exc, f"a consulta do Lote #{lote_id}")
+                self._logar(msg_erro, etapa="CONSULTA", nivel="ERRO")
                 self._agendar_ui(
-                    lambda err=str(exc): (
+                    lambda err=msg_erro: (
                         self.lbl_status_dl.configure(text="Falha na consulta."),
-                        self._exibir_feedback("dl", f"Erro na consulta: {err}", "erro"),
+                        self._exibir_feedback("dl", err, "erro"),
                     ),
                 )
             finally:
@@ -1646,9 +2160,10 @@ class AppESocial(ctk.CTk):
 def iniciar_interface() -> None:
     """Configura o logger global e inicia o loop principal da interface customtkinter."""
     logger = logging.getLogger("RoboESocial")
-    logger.setLevel(logging.INFO)
+    logger.setLevel(logging.DEBUG)
     if not logger.handlers:
         handler = logging.StreamHandler(sys.stdout)
+        handler.setLevel(logging.INFO)
         handler.setFormatter(logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
         logger.addHandler(handler)
 

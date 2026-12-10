@@ -5,6 +5,13 @@ from typing import Any
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
+from src.download_eventos import (
+    _JS_LER_LINHAS_VISIVEIS,
+    _avancar_proxima_pagina,
+    _linha_corresponde_item,
+    abrir_pagina_consulta,
+    executar_consulta_todas_solicitacoes,
+)
 from src.perfil_esocial import abrir_submenu_download, coletar_erro_visivel
 
 logger = logging.getLogger("RoboESocial")
@@ -13,6 +20,7 @@ MINUTOS_PERMITIDOS = ("00", "10", "20", "30", "40", "50")
 
 # Seletores específicos da tela de Solicitação de Eventos
 SEL_SUBMENU_SOLICITACAO = 'a[href="/portal/download/Pedido/Solicitacao"]'
+SEL_BTN_NOVA_SOLICITACAO = "a.btn-cadastro-tabela"
 SEL_TIPO_PEDIDO = "#TipoPedido"
 VALOR_TODOS_EVENTOS_PERIODO = "1"
 SEL_DATA_INICIAL = "#DataInicial"
@@ -96,6 +104,99 @@ def abrir_pagina_solicitacao(page: Page, timeout_ms: int = 20000) -> None:
         url_glob_esperada="**/download/Pedido/Solicitacao**",
         timeout_ms=timeout_ms,
     )
+
+
+def abrir_nova_solicitacao_da_consulta(page: Page, timeout_ms: int = 20000) -> None:
+    """
+    Reutiliza o atalho 'Nova Solicitação' da tela de Consulta para cadastrar outro período
+    do mesmo CNPJ sem voltar à Home nem refazer a troca de perfil.
+    """
+    if "/download/pedido/solicitacao" in (page.url or "").lower():
+        return
+
+    btn_nova = page.locator(SEL_BTN_NOVA_SOLICITACAO).first
+    if btn_nova.count() > 0 and btn_nova.is_visible():
+        logger.info("[NAVEGACAO] Clicando no atalho 'Nova Solicitação' na tela de Consulta...")
+        btn_nova.click()
+        try:
+            page.wait_for_url(
+                "**/download/Pedido/Solicitacao**",
+                wait_until="domcontentloaded",
+                timeout=timeout_ms,
+            )
+        except PlaywrightTimeoutError:
+            if "/download/pedido/solicitacao" not in (page.url or "").lower():
+                raise
+        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+        page.locator(SEL_TIPO_PEDIDO).wait_for(state="visible", timeout=timeout_ms)
+        return
+
+    abrir_pagina_solicitacao(page, timeout_ms=timeout_ms)
+
+
+def _chave_numerica_pedido(numero: str) -> int:
+    digitos = re.sub(r"\D", "", str(numero or ""))
+    return int(digitos) if digitos else 0
+
+
+def _localizar_pedido_existente_consulta(
+    page: Page,
+    dt_ini: str,
+    dt_fim: str,
+    hora_ini: str | None = None,
+    hora_fim: str | None = None,
+    numeros_ja_conhecidos: set[str] | None = None,
+    timeout_ms: int = 20000,
+) -> dict[str, str] | None:
+    """
+    Quando o portal recusa o envio informando 'Já existe um pedido do mesmo tipo',
+    acessa Download -> Consulta, executa a consulta e localiza o pedido correspondente
+    ao mesmo período/horário, retornando `numero_solicitacao` e `situacao`.
+    """
+    if "/download/pedido/consulta" not in (page.url or "").lower():
+        abrir_pagina_consulta(page, timeout_ms=timeout_ms)
+
+    if not executar_consulta_todas_solicitacoes(page, timeout_ms=timeout_ms):
+        return None
+
+    item_ref = {
+        "data_inicio": dt_ini,
+        "data_fim": dt_fim,
+        "hora_inicio": hora_ini or "",
+        "hora_fim": hora_fim or "",
+    }
+    conhecidos = set(numeros_ja_conhecidos or set())
+    candidatos_novos: list[dict[str, str]] = []
+    candidatos_todos: list[dict[str, str]] = []
+
+    while True:
+        linhas = page.evaluate(_JS_LER_LINHAS_VISIVEIS) or []
+        for row in linhas:
+            tipo = str(row.get("tipo") or "").lower()
+            if tipo and not any(t in tipo for t in ("todos os eventos", "período", "periodo")):
+                continue
+            if not _linha_corresponde_item(row, item_ref):
+                continue
+            num = str(row.get("numero") or "").strip()
+            if not num:
+                continue
+            registro = {
+                "numero_solicitacao": num,
+                "situacao": str(row.get("situacao") or "").strip(),
+            }
+            candidatos_todos.append(registro)
+            if num not in conhecidos:
+                candidatos_novos.append(registro)
+
+        if not _avancar_proxima_pagina(page):
+            break
+
+    lista_alvo = candidatos_novos or candidatos_todos
+    if not lista_alvo:
+        return None
+
+    lista_alvo.sort(key=lambda r: _chave_numerica_pedido(r["numero_solicitacao"]), reverse=True)
+    return lista_alvo[0]
 
 
 def _capturar_numero_pedido_recem_criado(
@@ -266,6 +367,34 @@ def solicitar_todos_eventos_periodo(
     )
     if erro_form:
         erro_norm = " ".join(erro_form.lower().split())
+        if "já existe um pedido do mesmo tipo" in erro_norm or "ja existe um pedido do mesmo tipo" in erro_norm:
+            logger.warning(
+                f"[SOLICITACAO] Portal informou pedido já existente ({erro_form}). Localizando na Consulta..."
+            )
+            existente = _localizar_pedido_existente_consulta(
+                page=page,
+                dt_ini=dt_ini,
+                dt_fim=dt_fim,
+                hora_ini=f"{h_ini}:{m_ini}" if mesmo_dia else None,
+                hora_fim=f"{h_fim}:{m_fim}" if mesmo_dia else None,
+                numeros_ja_conhecidos=numeros_ja_conhecidos,
+                timeout_ms=timeout_ms,
+            )
+            if existente is None:
+                raise RuntimeError(
+                    f"Portal informou que já existe um pedido do mesmo tipo ({dt_ini} a {dt_fim}), "
+                    "mas ele não foi localizado na tela de Consulta."
+                )
+            return {
+                "salvo": True,
+                "pedido_existente": True,
+                "url_final": page.url,
+                "mensagem": "Pedido já existente localizado na consulta.",
+                "numero_solicitacao": existente["numero_solicitacao"],
+                "situacao_portal": existente["situacao"] or "Solicitado",
+                "data_limite": data_limite_str,
+            }
+
         dt_erro = _extrair_data_limite_texto(erro_form) or data_limite
         dt_erro_str = dt_erro.strftime("%d/%m/%Y") if dt_erro else data_limite_str
         if any(

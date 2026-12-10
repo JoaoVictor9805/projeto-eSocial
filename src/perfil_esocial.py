@@ -207,8 +207,6 @@ def sair_portal_esocial(
     """
     def _log(msg: str, nivel: str = "info") -> None:
         getattr(logger, nivel)(msg)
-        if status_cb:
-            status_cb(msg)
 
     try:
         if page.is_closed():

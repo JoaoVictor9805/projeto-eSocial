@@ -351,13 +351,24 @@ def consultar_e_baixar_itens_lote(
 
     for item in itens_lote:
         arq_existente = str(item.get("arquivo_baixado") or "").strip()
-        if item.get("status") == "Baixado" and arq_existente and Path(arq_existente).exists():
+        ja_baixado = (
+            (item.get("status") == "Baixado" or bool(arq_existente))
+            and arq_existente
+            and Path(arq_existente).exists()
+        )
+        if ja_baixado:
+            status_preservado = (
+                item.get("status")
+                if item.get("status") not in ("", "Baixado")
+                else SITUACAO_DISPONIVEL
+            )
             _registrar_resultado({
                 "item_id": item["id"],
                 "numero_solicitacao": item.get("numero_solicitacao") or "",
-                "status": "Baixado",
+                "status": status_preservado,
                 "detalhe_status": "Arquivo já baixado anteriormente.",
                 "arquivo_baixado": arq_existente,
+                "baixado_agora": False,
             })
         else:
             pendentes[int(item["id"])] = item
@@ -405,9 +416,10 @@ def consultar_e_baixar_itens_lote(
                     _registrar_resultado({
                         "item_id": item_id_match,
                         "numero_solicitacao": num_row,
-                        "status": "Baixado",
+                        "status": SITUACAO_DISPONIVEL,
                         "detalhe_status": f"Baixado em {destino.name}",
                         "arquivo_baixado": str(caminho),
+                        "baixado_agora": True,
                     })
                 except Exception as exc:
                     _registrar_resultado({

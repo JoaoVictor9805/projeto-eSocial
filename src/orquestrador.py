@@ -11,6 +11,7 @@ from src.download_eventos import (
     executar_consulta_todas_solicitacoes,
 )
 from src.login_govbr import autenticar_com_certificado, conectar_playwright_cdp, fechar_navegador
+from src.logs_app import traduzir_erro_usuario
 from src.perfil_esocial import (
     GovBrIndisponivelError,
     garantir_pagina_esocial,
@@ -27,6 +28,7 @@ from src.repositorio_sqlite import (
 )
 from src.solicitacao_eventos import (
     DataLimitePortalError,
+    abrir_nova_solicitacao_da_consulta,
     abrir_pagina_solicitacao,
     solicitar_todos_eventos_periodo,
 )
@@ -40,7 +42,7 @@ CallbackProgresso = Callable[[int, int, str], None]
 
 
 def _notificar(cb: CallbackStatus | None, msg: str) -> None:
-    logger.info(msg)
+    logger.info(msg, extra={"ocultar_ui_dev": True})
     if cb:
         cb(msg)
 
@@ -88,12 +90,12 @@ def _encerrar_sessao_e_navegador(
                     continue
 
         if pagina_alvo is not None:
-            _notificar(status_cb, "Encerrando sessão no portal eSocial (SAIR)...")
+            _notificar(status_cb, "Encerrando sessão no portal eSocial...")
             logout_ok = sair_portal_esocial(pagina_alvo, status_cb=status_cb)
             if logout_ok:
                 _notificar(status_cb, "Sessão no portal eSocial encerrada com sucesso.")
             else:
-                _notificar(status_cb, "Aviso: não foi possível confirmar o logout via botão SAIR antes de fechar o navegador.")
+                _notificar(status_cb, "Aviso: não foi possível confirmar o encerramento da sessão antes de fechar o navegador.")
     finally:
         fechar_navegador(browser=browser, context=context, page=page)
         if playwright_mgr is not None:
@@ -222,6 +224,8 @@ def executar_lote_solicitacoes(
                     ao_iniciar_login=ao_iniciar_login,
                     ao_finalizar_login=ao_finalizar_login,
                 )
+                cnpj_ativo: str | None = None
+                razao_ativa = ""
 
                 while indice_atual < total:
                     if cancelar_event.is_set():
@@ -262,14 +266,21 @@ def executar_lote_solicitacoes(
                     razao = item.get("razao_social") or ""
                     try:
                         verificar_govbr_indisponivel(page)
-                        _notificar(status_cb, f"[{idx}/{total}] Trocando perfil para {cnpj_fmt}...")
-                        perfil = trocar_perfil_cnpj(page, cnpj=item["cnpj_digitos"])
-                        verificar_govbr_indisponivel(page)
-                        razao = perfil.get("razao_social") or razao
-                        if razao:
-                            repo.upsert_empresa(item["cnpj_digitos"], razao)
+                        if item["cnpj_digitos"] != cnpj_ativo:
+                            _notificar(status_cb, f"[{idx}/{total}] Trocando perfil para {cnpj_fmt}...")
+                            perfil = trocar_perfil_cnpj(page, cnpj=item["cnpj_digitos"])
+                            verificar_govbr_indisponivel(page)
+                            cnpj_ativo = item["cnpj_digitos"]
+                            razao_ativa = perfil.get("razao_social") or razao
+                            razao = razao_ativa
+                            if razao:
+                                repo.upsert_empresa(item["cnpj_digitos"], razao)
+                            abrir_pagina_solicitacao(page)
+                        else:
+                            razao = razao_ativa or razao
+                            _notificar(status_cb, f"[{idx}/{total}] Nova solicitação para {cnpj_fmt}...")
+                            abrir_nova_solicitacao_da_consulta(page)
 
-                        abrir_pagina_solicitacao(page)
                         verificar_govbr_indisponivel(page)
                         res = solicitar_todos_eventos_periodo(
                             page=page,
@@ -286,17 +297,28 @@ def executar_lote_solicitacoes(
                         num_pedido = res.get("numero_solicitacao") or ""
                         if num_pedido:
                             numeros_por_cnpj[item["cnpj_digitos"]].add(num_pedido)
+
+                        if res.get("pedido_existente"):
+                            status_item = str(res.get("situacao_portal") or "Solicitado").strip() or "Solicitado"
+                            msg_user = (
+                                f"[{idx}/{total}] {cnpj_fmt}: pedido já existente localizado "
+                                f"(pedido: {num_pedido} - {status_item})."
+                            )
+                        else:
+                            status_item = "Solicitado"
+                            msg_user = (
+                                f"[{idx}/{total}] {cnpj_fmt} -> Solicitado "
+                                f"(pedido: {num_pedido or 'não capturado'})."
+                            )
+
                         repo.atualizar_item_solicitacao(
                             item_id=item["id"],
-                            status="Solicitado",
+                            status=status_item,
                             numero_solicitacao=num_pedido,
                             detalhe_status=res.get("mensagem") or "Solicitação enviada.",
                             razao_social=razao,
                         )
-                        _notificar(
-                            status_cb,
-                            f"[{idx}/{total}] {cnpj_fmt} -> Solicitado (pedido: {num_pedido or 'não capturado'}).",
-                        )
+                        _notificar(status_cb, msg_user)
                         tentativas_govbr = 0
                         indice_atual += 1
                         if progresso_cb:
@@ -310,7 +332,11 @@ def executar_lote_solicitacoes(
                             detalhe_status=str(exc),
                             razao_social=razao,
                         )
-                        _notificar(status_cb, f"[{idx}/{total}] {cnpj_fmt} -> Data inválida ({exc})")
+                        logger.warning(f"[{idx}/{total}] {cnpj_fmt} -> Data inválida: {exc}")
+                        _notificar(
+                            status_cb,
+                            f"[{idx}/{total}] {cnpj_fmt}: período fora da data limite do portal.",
+                        )
                         tentativas_govbr = 0
                         indice_atual += 1
                         if progresso_cb:
@@ -324,7 +350,11 @@ def executar_lote_solicitacoes(
                             status="Erro na solicitação",
                             detalhe_status=str(exc),
                         )
-                        _notificar(status_cb, f"[{idx}/{total}] Erro em {cnpj_fmt}: {exc}")
+                        logger.exception(f"[{idx}/{total}] Erro técnico em {cnpj_fmt}: {exc}")
+                        _notificar(
+                            status_cb,
+                            f"[{idx}/{total}] {cnpj_fmt}: {traduzir_erro_usuario(exc, 'a solicitação')}",
+                        )
                         indice_atual += 1
                         if progresso_cb:
                             progresso_cb(idx, total, f"Concluído {idx}/{total}")
@@ -338,17 +368,24 @@ def executar_lote_solicitacoes(
                         status="Erro na solicitação",
                         detalhe_status=f"{exc} (limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido)",
                     )
+                    logger.error(
+                        f"[GOV.BR INDISPONÍVEL] Limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido em {cnpj_parado}: {exc}"
+                    )
                     _notificar(
                         status_cb,
-                        f"[GOV.BR INDISPONÍVEL] Limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido em {cnpj_parado}. Execução finalizada.",
+                        f"Portal gov.br indisponível após {MAX_TENTATIVAS_GOVBR} tentativas em {cnpj_parado}. Execução finalizada.",
                     )
                     raise GovBrIndisponivelError(
                         f"eSocial está indisponível após {MAX_TENTATIVAS_GOVBR} tentativas."
                     ) from exc
                 reiniciar_por_govbr = True
+                logger.warning(
+                    f"[GOV.BR INDISPONÍVEL] {exc} | Retomando {cnpj_parado} "
+                    f"(tentativa {tentativas_govbr}/{MAX_TENTATIVAS_GOVBR})"
+                )
                 _notificar(
                     status_cb,
-                    f"[GOV.BR INDISPONÍVEL] {exc} Encerrando navegador e retomando a partir de "
+                    f"Portal gov.br indisponível. Retomando a partir de "
                     f"{cnpj_parado} (tentativa {tentativas_govbr}/{MAX_TENTATIVAS_GOVBR})...",
                 )
             finally:
@@ -412,7 +449,7 @@ def executar_consulta_lote_downloads(
         if status_norm in finais_sem_arquivo:
             pulados_finais += 1
             continue
-        if status_norm == "baixado":
+        if status_norm == "baixado" or bool(arq_existente):
             if apenas_pendentes or (arq_existente and Path(arq_existente).exists()):
                 pulados_baixados += 1
                 continue
@@ -524,7 +561,7 @@ def executar_consulta_lote_downloads(
                                 )
                                 ids_atualizados_cnpj.add(int(res["item_id"]))
                                 atualizados += 1
-                                if (
+                                if res.get("baixado_agora") or (
                                     res["status"] == "Baixado"
                                     and "já baixado" not in res["detalhe_status"].lower()
                                 ):
@@ -556,7 +593,11 @@ def executar_consulta_lote_downloads(
                                 status="Erro na consulta",
                                 detalhe_status=str(exc),
                             )
-                        _notificar(status_cb, f"[{idx}/{total_grupos}] Erro ao consultar {cnpj_fmt}: {exc}")
+                        logger.exception(f"[{idx}/{total_grupos}] Erro técnico ao consultar {cnpj_fmt}: {exc}")
+                        _notificar(
+                            status_cb,
+                            f"[{idx}/{total_grupos}] {cnpj_fmt}: {traduzir_erro_usuario(exc, 'a consulta')}",
+                        )
                         indice_atual += 1
                         if progresso_cb:
                             progresso_cb(idx, total_grupos, f"Concluído {idx}/{total_grupos}")
@@ -573,17 +614,24 @@ def executar_consulta_lote_downloads(
                             status="Erro na consulta",
                             detalhe_status=f"{exc} (limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido)",
                         )
+                    logger.error(
+                        f"[GOV.BR INDISPONÍVEL] Limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido em {cnpj_parado}: {exc}"
+                    )
                     _notificar(
                         status_cb,
-                        f"[GOV.BR INDISPONÍVEL] Limite de {MAX_TENTATIVAS_GOVBR} tentativas atingido em {cnpj_parado}. Execução finalizada.",
+                        f"Portal gov.br indisponível após {MAX_TENTATIVAS_GOVBR} tentativas em {cnpj_parado}. Execução finalizada.",
                     )
                     raise GovBrIndisponivelError(
                         f"eSocial está indisponível após {MAX_TENTATIVAS_GOVBR} tentativas."
                     ) from exc
                 reiniciar_por_govbr = True
+                logger.warning(
+                    f"[GOV.BR INDISPONÍVEL] {exc} | Retomando {cnpj_parado} "
+                    f"(tentativa {tentativas_govbr}/{MAX_TENTATIVAS_GOVBR})"
+                )
                 _notificar(
                     status_cb,
-                    f"[GOV.BR INDISPONÍVEL] {exc} Encerrando navegador e retomando a partir de "
+                    f"Portal gov.br indisponível. Retomando a partir de "
                     f"{cnpj_parado} (tentativa {tentativas_govbr}/{MAX_TENTATIVAS_GOVBR})...",
                 )
             finally:
