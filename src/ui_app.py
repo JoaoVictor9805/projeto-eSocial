@@ -5,10 +5,11 @@ import sys
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from tkinter import TclError, filedialog
+from tkinter import TclError, filedialog, messagebox
 from typing import Any, Callable
 
 import customtkinter as ctk
+from PIL import Image, ImageDraw
 
 from src.importacao_planilha import importar_empresas_planilha
 from src.login_govbr import CERTIFICADO_PADRAO, matar_processos_chrome_automacao
@@ -35,6 +36,34 @@ EMPRESAS_POR_PAGINA = 20
 ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 ctk.ThemeManager.theme["CTkEntry"]["corner_radius"] = 0
+
+
+def _criar_icone_lixeira(tamanho: int = 16) -> ctk.CTkImage:
+    """Desenha um ícone minimalista de lixeira em alta resolução para os cards de lote."""
+    escala = 4
+    lado = tamanho * escala
+
+    def _desenhar(cor: tuple[int, int, int, int]) -> Image.Image:
+        img = Image.new("RGBA", (lado, lado), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        traco = max(3, escala)
+        # Alça superior e tampa
+        draw.line([(24, 10), (40, 10)], fill=cor, width=traco)
+        draw.line([(24, 10), (24, 16)], fill=cor, width=traco)
+        draw.line([(40, 10), (40, 16)], fill=cor, width=traco)
+        draw.line([(12, 16), (52, 16)], fill=cor, width=traco)
+        # Corpo da lixeira
+        draw.polygon([(17, 16), (20, 54), (44, 54), (47, 16)], outline=cor, width=traco)
+        # Hastes internas
+        draw.line([(27, 25), (28, 45)], fill=cor, width=traco)
+        draw.line([(37, 25), (36, 45)], fill=cor, width=traco)
+        return img.resize((tamanho, tamanho), Image.Resampling.LANCZOS)
+
+    return ctk.CTkImage(
+        light_image=_desenhar((85, 92, 100, 255)),
+        dark_image=_desenhar((190, 196, 204, 255)),
+        size=(tamanho, tamanho),
+    )
 
 
 def _validar_config_periodo(
@@ -561,6 +590,7 @@ class AppESocial(ctk.CTk):
         self._dl_cards_lotes: dict[int, tuple[ctk.CTkFrame, ctk.CTkButton]] = {}
         self._pool_cards_lotes: list[dict[str, Any]] = []
         self._lbl_lotes_vazio: ctk.CTkLabel | None = None
+        self._icone_lixeira: ctk.CTkImage = _criar_icone_lixeira(16)
         self._relatorio_render_id: int = 0
         self._relatorio_after_id: str | None = None
         self._modo_log: ModoLog = "user"
@@ -1544,16 +1574,31 @@ class AppESocial(ctk.CTk):
         dir_btns = ctk.CTkFrame(card, fg_color="transparent")
         dir_btns.pack(side="right", padx=12, pady=8)
 
-        btn_sel = ctk.CTkButton(dir_btns, text="Selecionar", width=140)
+        col_btns = ctk.CTkFrame(dir_btns, fg_color="transparent")
+        col_btns.pack(side="left")
+
+        btn_sel = ctk.CTkButton(col_btns, text="Selecionar", width=140)
         btn_sel.pack(pady=(0, 4))
 
         btn_rel = ctk.CTkButton(
-            dir_btns,
+            col_btns,
             text="Ver Relatório",
             width=140,
             fg_color="#495057",
         )
         btn_rel.pack()
+
+        btn_excluir = ctk.CTkButton(
+            dir_btns,
+            text="",
+            image=self._icone_lixeira,
+            width=28,
+            height=28,
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color="#c0392b",
+        )
+        btn_excluir.pack(side="left", padx=(8, 0))
 
         slot = {
             "card": card,
@@ -1561,6 +1606,7 @@ class AppESocial(ctk.CTk):
             "lbl_resumo": lbl_resumo,
             "btn_sel": btn_sel,
             "btn_rel": btn_rel,
+            "btn_excluir": btn_excluir,
         }
         self._pool_cards_lotes.append(slot)
         return slot
@@ -1644,6 +1690,10 @@ class AppESocial(ctk.CTk):
                 command=lambda lote_id=lid: self._selecionar_lote(lote_id),
             )
             slot["btn_rel"].configure(command=lambda l=lote: self._abrir_relatorio_lote(l))
+            slot["btn_excluir"].configure(
+                state="disabled" if self.em_execucao else "normal",
+                command=lambda lote_id=lid: self._excluir_lote(lote_id),
+            )
             slot["card"].pack(fill="x", padx=4, pady=5)
 
             if not bloqueado:
@@ -1660,6 +1710,24 @@ class AppESocial(ctk.CTk):
         else:
             self._lotes_selecionados_ids.add(lote_id)
         self._atualizar_destaque_lotes()
+
+    def _excluir_lote(self, lote_id: int) -> None:
+        if self.em_execucao:
+            self._exibir_feedback(
+                "dl", "Aguarde o término da execução atual antes de excluir um lote.", "erro"
+            )
+            return
+        if not messagebox.askyesno(
+            "Excluir Lote",
+            f"Deseja realmente excluir o Lote #{lote_id} da lista?",
+            parent=self,
+        ):
+            return
+        self._lotes_selecionados_ids.discard(lote_id)
+        removido = self.repo.remover_lote(lote_id)
+        self._recarregar_cards_downloads()
+        if removido:
+            self._exibir_feedback("dl", f"Lote #{lote_id} excluído da lista.", "neutro")
 
     def _atualizar_destaque_lotes(self) -> None:
         cor_padrao = ctk.ThemeManager.theme["CTkButton"]["fg_color"]

@@ -467,3 +467,9 @@ class RepositorioESocial:
         with self._conectar() as conn:
             cur = conn.execute("DELETE FROM lotes WHERE criado_em <= ?", (limite,))
             return cur.rowcount
+
+    def remover_lote(self, lote_id: int) -> bool:
+        """Remove um lote específico pelo ID (e seus `lote_itens` via ON DELETE CASCADE)."""
+        with self._conectar() as conn:
+            cur = conn.execute("DELETE FROM lotes WHERE id = ?", (lote_id,))
+            return cur.rowcount > 0

@@ -643,7 +643,7 @@ def executar_consulta_lotes_downloads(
                 pulados_finais += 1
                 continue
             if status_norm == "baixado" or bool(arq_existente):
-                if apenas_pendentes or (arq_existente and Path(arq_existente).exists()):
+                if apenas_pendentes:
                     pulados_baixados += 1
                     continue
 
@@ -790,18 +790,31 @@ def executar_consulta_lotes_downloads(
                                     )
                                 ids_atualizados_cnpj.add(item_id_prim)
                                 atualizados += 1
+                                for it_mem in itens_cnpj:
+                                    if int(it_mem["id"]) == item_id_prim:
+                                        it_mem["status"] = res["status"]
+                                        it_mem["arquivo_baixado"] = res.get("arquivo_baixado") or ""
+                                        if res.get("baixado_agora"):
+                                            it_mem["_baixado_nesta_execucao"] = True
+                                        if res.get("numero_solicitacao"):
+                                            it_mem["numero_solicitacao"] = res["numero_solicitacao"]
+                                        break
                                 if res.get("baixado_agora") or (
                                     res["status"] == "Baixado"
                                     and "já baixado" not in res["detalhe_status"].lower()
                                 ):
                                     baixados_agora += 1
 
+                            kwargs_consulta: dict[str, Any] = {}
+                            if not apenas_pendentes:
+                                kwargs_consulta["forcar_redownload"] = True
                             consultar_e_baixar_itens_lote(
                                 page=page,
                                 itens_lote=itens_cnpj,
                                 pasta_empresa=pasta_empresa,
                                 lote_com_7_dias=lote_com_7_dias,
                                 on_item_atualizado=_ao_atualizar_item,
+                                **kwargs_consulta,
                             )
                             verificar_govbr_indisponivel(page)
                             _notificar(status_cb, f"[{idx}/{total_grupos}] {cnpj_fmt} consultado.")

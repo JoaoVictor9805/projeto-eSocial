@@ -6,6 +6,7 @@ from typing import Any, Callable
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from src.perfil_esocial import (
+    GovBrIndisponivelError,
     PortalInstabilidadeError,
     TRECHOS_MODAL_ERRO_PORTAL,
     abrir_submenu_download,
@@ -193,24 +194,41 @@ def _obter_numero_pagina_atual(page: Page) -> str:
 
 
 def _avancar_proxima_pagina(page: Page, timeout_ms: int = 15000) -> bool:
-    """Clica em 'Próxima' na paginação do DataTables se o botão estiver habilitado."""
+    """Avança para a próxima página do DataTables usando clique e fallbacks JS/API."""
     btn_next = page.locator(SEL_BOTAO_PROXIMA_PAGINA)
-    if btn_next.count() == 0 or not btn_next.is_visible():
-        return False
-
-    classes = (btn_next.get_attribute("class") or "").lower().split()
-    if "disabled" in classes:
-        return False
-
     pagina_anterior = _obter_numero_pagina_atual(page)
+    proxima_pagina_num = str(int(pagina_anterior) + 1) if pagina_anterior.isdigit() else ""
+
+    tem_next_dom = btn_next.count() > 0 and btn_next.is_visible()
+    if tem_next_dom:
+        classes = (btn_next.get_attribute("class") or "").lower().split()
+        if "disabled" in classes:
+            return False
+    else:
+        # Fallback caso o botão 'next' não esteja visível, mas haja paginação via DataTables/numeração
+        tem_proxima_dt = False
+        try:
+            tem_proxima_dt = bool(
+                page.evaluate(
+                    """
+                    () => {
+                        if (!window.jQuery || !window.jQuery.fn || !window.jQuery.fn.dataTable) return false;
+                        const tbl = window.jQuery('#DataTables_Table_0');
+                        if (!tbl.length || !window.jQuery.fn.dataTable.isDataTable(tbl)) return false;
+                        const info = tbl.DataTable().page.info();
+                        return info && (info.page + 1) < info.pages;
+                    }
+                    """
+                )
+            )
+        except Exception:
+            tem_proxima_dt = False
+        if not tem_proxima_dt:
+            verificar_modal_erro_portal(page)
+            return False
+
     primeira_celula = page.locator(f"{SEL_TABELA_SOLICITACOES} tbody tr td").first
     texto_primeira_celula = primeira_celula.inner_text().strip() if primeira_celula.count() > 0 else ""
-
-    try:
-        btn_next.scroll_into_view_if_needed(timeout=3000)
-    except Exception:
-        pass
-    btn_next.click()
 
     def _aguardar_troca_pagina(espera_ms: int) -> bool:
         try:
@@ -230,18 +248,73 @@ def _avancar_proxima_pagina(page: Page, timeout_ms: int = 15000) -> bool:
         except PlaywrightTimeoutError:
             return False
 
-    if not _aguardar_troca_pagina(min(timeout_ms, 8000)):
-        # Fallback via JS click caso algum overlay/scroll tenha impedido o clique normal
+    # 1) Tentativa padrão: clique no botão 'Próxima' (#DataTables_Table_0_next)
+    if tem_next_dom:
+        try:
+            btn_next.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        try:
+            btn_next.click(timeout=min(timeout_ms, 5000))
+        except Exception as exc:
+            logger.debug(f"[DOWNLOAD] Clique normal em 'Próxima' falhou na pág. {pagina_anterior}: {exc}")
+
+        if _aguardar_troca_pagina(min(timeout_ms, 6000)):
+            verificar_modal_erro_portal(page)
+            return True
+
+    # 2) Fallback: clicar diretamente no botão numérico da próxima página (ex: '2')
+    if proxima_pagina_num:
+        try:
+            btn_num = page.locator(
+                f"#DataTables_Table_0_paginate a.paginate_button",
+                has_text=re.compile(rf"^\s*{re.escape(proxima_pagina_num)}\s*$"),
+            ).first
+            if btn_num.count() > 0 and btn_num.is_visible():
+                btn_num.click(timeout=min(timeout_ms, 5000))
+                if _aguardar_troca_pagina(min(timeout_ms, 6000)):
+                    verificar_modal_erro_portal(page)
+                    return True
+        except Exception as exc:
+            logger.debug(f"[DOWNLOAD] Clique no botão da página {proxima_pagina_num} falhou: {exc}")
+
+    # 3) Fallback via JS click no botão 'Próxima'
+    if tem_next_dom:
         try:
             btn_next.evaluate("el => el.click()")
         except Exception:
             pass
-        if not _aguardar_troca_pagina(min(timeout_ms, 5000)):
+        if _aguardar_troca_pagina(min(timeout_ms, 5000)):
             verificar_modal_erro_portal(page)
-            return False
+            return True
+
+    # 4) Fallback via API DataTables (page('next').draw('page'))
+    try:
+        acionado = page.evaluate(
+            """
+            () => {
+                if (!window.jQuery || !window.jQuery.fn || !window.jQuery.fn.dataTable) return false;
+                const tbl = window.jQuery('#DataTables_Table_0');
+                if (!tbl.length || !window.jQuery.fn.dataTable.isDataTable(tbl)) return false;
+                const dt = tbl.DataTable();
+                const info = dt.page.info();
+                if (!info || (info.page + 1) >= info.pages) return false;
+                dt.page('next').draw('page');
+                return true;
+            }
+            """
+        )
+        if acionado and _aguardar_troca_pagina(min(timeout_ms, 6000)):
+            verificar_modal_erro_portal(page)
+            return True
+    except Exception as exc:
+        logger.debug(f"[DOWNLOAD] Fallback via API DataTables falhou: {exc}")
 
     verificar_modal_erro_portal(page)
-    return True
+    logger.warning(
+        f"[DOWNLOAD] Não foi possível avançar da página {pagina_anterior} para a próxima página."
+    )
+    return False
 
 
 def _sanitizar_nome_arquivo(nome_sugerido: str, numero_solicitacao: str) -> str:
@@ -305,6 +378,7 @@ def _baixar_com_retentativa(
                 timeout_ms=timeout_ms,
             )
         except Exception as exc:
+            verificar_modal_erro_portal(page)
             ultimo_erro = exc
             logger.warning(
                 f"[DOWNLOAD] Tentativa {tentativa}/{max_tentativas} falhou para pedido "
@@ -425,6 +499,7 @@ def consultar_e_baixar_itens_lote(
     pasta_empresa: Path | str,
     timeout_ms: int = 60000,
     lote_com_7_dias: bool = False,
+    forcar_redownload: bool = False,
     on_item_atualizado: Callable[[dict[str, Any]], None] | None = None,
 ) -> list[dict[str, Any]]:
     """
@@ -444,8 +519,10 @@ def consultar_e_baixar_itens_lote(
 
     for item in itens_lote:
         arq_existente = str(item.get("arquivo_baixado") or "").strip()
+        respeitar_existente = (not forcar_redownload) or bool(item.get("_baixado_nesta_execucao"))
         ja_baixado = (
-            (item.get("status") == "Baixado" or bool(arq_existente))
+            respeitar_existente
+            and (item.get("status") == "Baixado" or bool(arq_existente))
             and arq_existente
             and Path(arq_existente).exists()
         )
@@ -478,7 +555,12 @@ def consultar_e_baixar_itens_lote(
 
     while pendentes:
         paginas_percorridas += 1
+        pagina_atual = _obter_numero_pagina_atual(page)
         linhas_visiveis = page.evaluate(_JS_LER_LINHAS_VISIVEIS)
+        logger.info(
+            f"[DOWNLOAD] Página {pagina_atual}: {len(linhas_visiveis)} linha(s) visível(is), "
+            f"{len(pendentes)} item(ns) pendente(s)."
+        )
 
         for row in linhas_visiveis:
             num_row = row["numero"]
@@ -514,7 +596,10 @@ def consultar_e_baixar_itens_lote(
                         "arquivo_baixado": str(caminho),
                         "baixado_agora": True,
                     })
+                except (PortalInstabilidadeError, GovBrIndisponivelError):
+                    raise
                 except Exception as exc:
+                    verificar_modal_erro_portal(page)
                     _registrar_resultado({
                         "item_id": item_id_match,
                         "numero_solicitacao": num_row,
@@ -553,6 +638,9 @@ def consultar_e_baixar_itens_lote(
 
         if not pendentes or not _avancar_proxima_pagina(page):
             break
+
+    if pendentes:
+        verificar_modal_erro_portal(page)
 
     for item_id, item_lote in pendentes.items():
         if lote_com_7_dias:
