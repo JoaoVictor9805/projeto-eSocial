@@ -5,7 +5,13 @@ from typing import Any, Callable
 
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
-from src.perfil_esocial import abrir_submenu_download, coletar_erro_visivel
+from src.perfil_esocial import (
+    PortalInstabilidadeError,
+    TRECHOS_MODAL_ERRO_PORTAL,
+    abrir_submenu_download,
+    coletar_erro_visivel,
+    verificar_modal_erro_portal,
+)
 
 logger = logging.getLogger("RoboESocial")
 
@@ -23,7 +29,49 @@ SITUACAO_DISPONIVEL = "Disponível para Baixar"
 SITUACAO_NENHUM_EVENTO = "Nenhum evento encontrado"
 MAX_TENTATIVAS_DOWNLOAD = 3
 
-# Lê em uma única chamada todas as linhas visíveis da página atual do DataTables.
+# Lê todas as linhas cadastradas no DataTables (inclusive páginas não visíveis) quando a API jQuery está ativa.
+_JS_LER_TODAS_LINHAS_DATATABLES = """
+() => {
+    try {
+        if (!window.jQuery || !window.jQuery.fn || !window.jQuery.fn.dataTable) return null;
+        const tbl = window.jQuery('#DataTables_Table_0');
+        if (!tbl.length || !window.jQuery.fn.dataTable.isDataTable(tbl)) return null;
+        const dt = tbl.DataTable();
+        const dados = dt.rows().data();
+        if (!dados || typeof dados.length !== 'number') return null;
+
+        const tmp = document.createElement('div');
+        const limpar = (val) => {
+            if (val === null || val === undefined) return '';
+            tmp.innerHTML = String(val);
+            return (tmp.textContent || tmp.innerText || '').replace(/\\s+/g, ' ').trim();
+        };
+
+        const resultado = [];
+        for (let i = 0; i < dados.length; i++) {
+            const row = dados[i];
+            if (!row || row.length < 6) continue;
+            tmp.innerHTML = String(row[6] || '');
+            const link = tmp.querySelector('a.icone-baixar');
+            resultado.push({
+                numero: limpar(row[0]),
+                solicitante: limpar(row[1]),
+                tipo: limpar(row[2]),
+                detalhamento: limpar(row[3]),
+                situacao: limpar(row[4]),
+                data_hora: limpar(row[5]),
+                href_download: link ? (link.getAttribute('href') || '') : ''
+            });
+        }
+        return {
+            "origem": "datatables",
+            "linhas": resultado,
+        };
+    } catch (e) {
+        return null;
+    }
+}
+"""
 _JS_LER_LINHAS_VISIVEIS = """
 () => {
     const linhas = document.querySelectorAll('#DataTables_Table_0 tbody tr');
@@ -74,26 +122,50 @@ def executar_consulta_todas_solicitacoes(page: Page, timeout_ms: int = 20000) ->
     select_tipo.wait_for(state="visible", timeout=timeout_ms)
     select_tipo.select_option(value="1")
 
+    timeout_consulta_ms = max(timeout_ms, 45000)
     btn_consultar = page.locator(SEL_BTN_CONSULTAR)
     btn_consultar.wait_for(state="visible", timeout=timeout_ms)
-    btn_consultar.click()
+    btn_consultar.click(no_wait_after=True, timeout=timeout_ms)
 
+    timed_out_consulta = False
     try:
         page.wait_for_function(
             """
-            () => {
+            (trechosErro) => {
                 const tbl = document.querySelector('#DataTables_Table_0');
                 if (tbl && tbl.offsetParent !== null) return true;
                 const alertas = document.querySelectorAll('.alert-info, .alert-warning, .alert-danger, .validation-summary-errors');
-                return Array.from(alertas).some(el => el.offsetParent !== null && el.innerText.trim().length > 0);
+                if (Array.from(alertas).some(el => el.offsetParent !== null && el.innerText.trim().length > 0)) {
+                    return true;
+                }
+                const modais = document.querySelectorAll(
+                    '.modal.in, .modal.show, .modal[style*="display: block"], [role="dialog"], .ui-dialog'
+                );
+                for (const m of modais) {
+                    const st = window.getComputedStyle(m);
+                    if (st.display !== 'none' && st.visibility !== 'hidden' && m.offsetParent !== null) {
+                        const txt = (m.innerText || '').toLowerCase();
+                        if (trechosErro.some(t => txt.includes(t)) || (txt.includes('oops') && txt.includes('ticket'))) {
+                            return true;
+                        }
+                    }
+                }
+                const bodyTxt = document.body ? (document.body.innerText || '').toLowerCase() : '';
+                return trechosErro.some(t => bodyTxt.includes(t));
             }
             """,
-            timeout=timeout_ms,
+            arg=list(TRECHOS_MODAL_ERRO_PORTAL),
+            timeout=timeout_consulta_ms,
         )
+    except PlaywrightTimeoutError:
+        timed_out_consulta = True
+
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
     except PlaywrightTimeoutError:
         pass
 
-    page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+    verificar_modal_erro_portal(page)
 
     erro = coletar_erro_visivel(page, (".alert-danger", ".validation-summary-errors"))
     if erro:
@@ -102,6 +174,11 @@ def executar_consulta_todas_solicitacoes(page: Page, timeout_ms: int = 20000) ->
     tabela = page.locator(SEL_TABELA_SOLICITACOES)
     if tabela.count() > 0 and tabela.is_visible():
         return True
+
+    if timed_out_consulta:
+        raise PortalInstabilidadeError(
+            f"Tempo limite ({timeout_consulta_ms}ms) excedido ao aguardar resultado da consulta."
+        )
 
     logger.info("[CONSULTA] Nenhuma tabela de solicitações exibida após consultar.")
     return False
@@ -129,25 +206,41 @@ def _avancar_proxima_pagina(page: Page, timeout_ms: int = 15000) -> bool:
     primeira_celula = page.locator(f"{SEL_TABELA_SOLICITACOES} tbody tr td").first
     texto_primeira_celula = primeira_celula.inner_text().strip() if primeira_celula.count() > 0 else ""
 
+    try:
+        btn_next.scroll_into_view_if_needed(timeout=3000)
+    except Exception:
+        pass
     btn_next.click()
 
-    # Aguarda a troca efetiva da página ativa ou da primeira linha visível da tabela
-    try:
-        page.wait_for_function(
-            """
-            ([pagAnt, celAnt]) => {
-                const cur = document.querySelector('#DataTables_Table_0_paginate a.paginate_button.current');
-                if (cur && cur.innerText.trim() !== pagAnt) return true;
-                const td = document.querySelector('#DataTables_Table_0 tbody tr td');
-                return Boolean(td && td.innerText.trim() !== celAnt);
-            }
-            """,
-            arg=[pagina_anterior, texto_primeira_celula],
-            timeout=timeout_ms,
-        )
-    except PlaywrightTimeoutError:
-        return False
+    def _aguardar_troca_pagina(espera_ms: int) -> bool:
+        try:
+            page.wait_for_function(
+                """
+                ([pagAnt, celAnt]) => {
+                    const cur = document.querySelector('#DataTables_Table_0_paginate a.paginate_button.current');
+                    if (cur && cur.innerText.trim() !== pagAnt) return true;
+                    const td = document.querySelector('#DataTables_Table_0 tbody tr td');
+                    return Boolean(td && td.innerText.trim() !== celAnt);
+                }
+                """,
+                arg=[pagina_anterior, texto_primeira_celula],
+                timeout=espera_ms,
+            )
+            return True
+        except PlaywrightTimeoutError:
+            return False
 
+    if not _aguardar_troca_pagina(min(timeout_ms, 8000)):
+        # Fallback via JS click caso algum overlay/scroll tenha impedido o clique normal
+        try:
+            btn_next.evaluate("el => el.click()")
+        except Exception:
+            pass
+        if not _aguardar_troca_pagina(min(timeout_ms, 5000)):
+            verificar_modal_erro_portal(page)
+            return False
+
+    verificar_modal_erro_portal(page)
     return True
 
 

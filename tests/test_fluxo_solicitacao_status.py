@@ -282,6 +282,8 @@ class TestFluxoSolicitacaoStatus(unittest.TestCase):
                     {"cnpj": cnpj, "data_inicio": "01/03/2018", "data_fim": "31/03/2018"},
                     {"cnpj": cnpj, "data_inicio": "01/04/2018", "data_fim": "30/04/2018"},
                     {"cnpj": cnpj, "data_inicio": "01/05/2018", "data_fim": "31/05/2018"},
+                    {"cnpj": cnpj, "data_inicio": "01/06/2018", "data_fim": "30/06/2018"},
+                    {"cnpj": cnpj, "data_inicio": "01/07/2018", "data_fim": "31/07/2018"},
                 ],
             )
             itens = repo.obter_itens_lote(lote_id)
@@ -298,6 +300,8 @@ class TestFluxoSolicitacaoStatus(unittest.TestCase):
             repo.atualizar_item_solicitacao(itens[2]["id"], "Erro na solicitação", "", "Timeout")
             repo.atualizar_item_solicitacao(itens[3]["id"], "Data inválida", "", "Excede limite")
             repo.atualizar_item_solicitacao(itens[4]["id"], "Cancelado", "", "Cancelado")
+            repo.atualizar_item_solicitacao(itens[5]["id"], "Não localizado", "", "Já existe mas não localizado")
+            # itens[6] permanece 'Pendente' (não enviado)
 
             contagem = repo.contar_pedidos_hoje_por_cnpj([cnpj])
             self.assertEqual(contagem[cnpj], 1)

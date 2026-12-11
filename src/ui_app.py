@@ -20,7 +20,7 @@ from src.logs_app import (
     traduzir_erro_usuario,
 )
 from src.orquestrador import (
-    executar_consulta_lote_downloads,
+    executar_consulta_lotes_downloads,
     executar_lote_solicitacoes,
     validar_limite_diario_por_cnpj,
 )
@@ -557,7 +557,7 @@ class AppESocial(ctk.CTk):
         self._todas_empresas_cache: list[dict[str, Any]] | None = None
         self._pool_linhas_empresas: list[dict[str, Any]] = []
         self._lbl_empresas_vazio: ctk.CTkLabel | None = None
-        self._lote_selecionado_id: int | None = None
+        self._lotes_selecionados_ids: set[int] = set()
         self._dl_cards_lotes: dict[int, tuple[ctk.CTkFrame, ctk.CTkButton]] = {}
         self._pool_cards_lotes: list[dict[str, Any]] = []
         self._lbl_lotes_vazio: ctk.CTkLabel | None = None
@@ -1590,8 +1590,7 @@ class AppESocial(ctk.CTk):
             if not sem_itens_consultaveis and dias < DIAS_EXPIRACAO_LOTE:
                 lotes_validos.add(l["id"])
 
-        if self._lote_selecionado_id not in lotes_validos:
-            self._lote_selecionado_id = None
+        self._lotes_selecionados_ids &= lotes_validos
 
         if self._lbl_lotes_vazio is None:
             self._lbl_lotes_vazio = ctk.CTkLabel(
@@ -1611,7 +1610,7 @@ class AppESocial(ctk.CTk):
         for idx, lote in enumerate(lotes):
             slot = self._obter_ou_criar_card_lote(idx)
             lid = lote["id"]
-            titulo = f"Lote #{lid}  |  {lote['criado_em']}  |  {lote['total_itens']} empresa(s)"
+            titulo = f"Lote #{lid}  |  {lote['criado_em']}  |  {lote['total_itens']} consulta(s)"
             resumo = (
                 f"Baixados: {lote['total_baixados']}  |  Pendentes/Outros: {lote['total_pendentes']}  |  "
                 f"Erros: {lote['total_erros']}\n"
@@ -1656,14 +1655,17 @@ class AppESocial(ctk.CTk):
         self._atualizar_destaque_lotes()
 
     def _selecionar_lote(self, lote_id: int) -> None:
-        self._lote_selecionado_id = None if self._lote_selecionado_id == lote_id else lote_id
+        if lote_id in self._lotes_selecionados_ids:
+            self._lotes_selecionados_ids.remove(lote_id)
+        else:
+            self._lotes_selecionados_ids.add(lote_id)
         self._atualizar_destaque_lotes()
 
     def _atualizar_destaque_lotes(self) -> None:
         cor_padrao = ctk.ThemeManager.theme["CTkButton"]["fg_color"]
         hover_padrao = ctk.ThemeManager.theme["CTkButton"]["hover_color"]
         for lid, (card, btn_sel) in self._dl_cards_lotes.items():
-            selecionado = lid == self._lote_selecionado_id
+            selecionado = lid in self._lotes_selecionados_ids
             if selecionado:
                 card.configure(border_width=2, border_color="#3b8ed0", fg_color=("gray82", "#1a2636"))
                 btn_sel.configure(
@@ -1684,12 +1686,12 @@ class AppESocial(ctk.CTk):
                 )
 
     def _executar_consulta_selecionada(self) -> None:
-        if self._lote_selecionado_id is None:
+        if not self._lotes_selecionados_ids:
             self._exibir_feedback(
-                "dl", "Selecione um lote na lista antes de executar a consulta.", "erro"
+                "dl", "Selecione ao menos um lote na lista antes de executar a consulta.", "erro"
             )
             return
-        self._iniciar_consulta_lote(self._lote_selecionado_id)
+        self._iniciar_consulta_lotes(sorted(self._lotes_selecionados_ids))
 
     def _cancelar_render_relatorio(self) -> None:
         self._relatorio_render_id += 1
@@ -2076,7 +2078,7 @@ class AppESocial(ctk.CTk):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _iniciar_consulta_lote(self, lote_id: int) -> None:
+    def _iniciar_consulta_lotes(self, lote_ids: list[int]) -> None:
         if self.em_execucao:
             return
 
@@ -2087,6 +2089,7 @@ class AppESocial(ctk.CTk):
             )
             return
 
+        desc_lotes = ", ".join(f"#{lid}" for lid in lote_ids)
         apenas_pendentes = self.var_apenas_pendentes.get()
         self.cancelar_event.clear()
         self._exibir_feedback("dl", "", "neutro")
@@ -2097,8 +2100,8 @@ class AppESocial(ctk.CTk):
 
         def _worker() -> None:
             try:
-                resumo = executar_consulta_lote_downloads(
-                    lote_id=lote_id,
+                resumo = executar_consulta_lotes_downloads(
+                    lote_ids=lote_ids,
                     pasta_destino=pasta_destino,
                     repo=self.repo,
                     cancelar_event=self.cancelar_event,
@@ -2115,21 +2118,21 @@ class AppESocial(ctk.CTk):
                     ),
                 )
                 msg_fim = (
-                    f"Consulta do Lote #{lote_id} concluída: "
+                    f"Consulta do(s) Lote(s) {desc_lotes} concluída: "
                     f"{resumo['baixados']} arquivo(s) baixado(s), {resumo['atualizados']} item(ns) atualizado(s)."
                 )
                 self._logar(msg_fim)
                 if self.cancelar_event.is_set():
                     self._agendar_ui(
-                        lambda lid=lote_id: self._exibir_feedback(
-                            "dl", f"Consulta do Lote #{lid} interrompida por cancelamento.", "erro"
+                        lambda dl=desc_lotes: self._exibir_feedback(
+                            "dl", f"Consulta do(s) Lote(s) {dl} interrompida por cancelamento.", "erro"
                         ),
                     )
                 else:
                     self._agendar_ui(lambda msg=msg_fim: self._exibir_feedback("dl", msg, "sucesso"))
             except GovBrIndisponivelError as exc:
                 logging.getLogger("RoboESocial").warning(
-                    "eSocial indisponível na consulta do Lote #%s: %s", lote_id, exc
+                    "eSocial indisponível na consulta do(s) Lote(s) %s: %s", desc_lotes, exc
                 )
                 msg_indisp = traduzir_erro_usuario(exc)
                 self._logar(msg_indisp, etapa="PORTAL", nivel="ERRO")
@@ -2141,9 +2144,9 @@ class AppESocial(ctk.CTk):
                 )
             except Exception as exc:
                 logging.getLogger("RoboESocial").exception(
-                    "Erro inesperado na consulta do Lote #%s: %s", lote_id, exc
+                    "Erro inesperado na consulta do(s) Lote(s) %s: %s", desc_lotes, exc
                 )
-                msg_erro = traduzir_erro_usuario(exc, f"a consulta do Lote #{lote_id}")
+                msg_erro = traduzir_erro_usuario(exc, f"a consulta do(s) Lote(s) {desc_lotes}")
                 self._logar(msg_erro, etapa="CONSULTA", nivel="ERRO")
                 self._agendar_ui(
                     lambda err=msg_erro: (

@@ -22,10 +22,23 @@ TRECHOS_GOVBR_INDISPONIVEL = (
     "sistema gov.br está indisponível",
     "gov.br está indisponível",
 )
+TRECHOS_MODAL_ERRO_PORTAL = (
+    "não foi possível concluir",
+    "nao foi possivel concluir",
+    "abrimos um ticket",
+    "número do ticket",
+    "numero do ticket",
+    "já relatamos o problema",
+    "ja relatamos o problema",
+)
 
 
 class GovBrIndisponivelError(RuntimeError):
     """Levantada quando o portal exibe indisponibilidade temporária do GOV.BR."""
+
+
+class PortalInstabilidadeError(RuntimeError):
+    """Levantada quando o portal exibe modal/mensagem de erro interno ou ticket."""
 
 
 def verificar_govbr_indisponivel(page: Page) -> None:
@@ -36,11 +49,137 @@ def verificar_govbr_indisponivel(page: Page) -> None:
         texto = page.evaluate("() => document.body ? document.body.innerText : ''") or ""
     except Exception:
         return
+    if not isinstance(texto, str):
+        return
     texto_norm = " ".join(texto.lower().split())
     if any(trecho in texto_norm for trecho in TRECHOS_GOVBR_INDISPONIVEL):
         raise GovBrIndisponivelError(
             "Prezado usuário, no momento o sistema GOV.BR está indisponível."
         )
+
+
+def detectar_modal_erro_portal(page: Page) -> str:
+    """
+    Detecta modal Bootstrap/ARIA ou página de erro interno do eSocial
+    (ex.: 'Não foi possível concluir...', 'abrimos um ticket...').
+    """
+    if page is None or page.is_closed():
+        return ""
+    try:
+        resultado = page.evaluate(
+            """
+            (trechos) => {
+                const visivel = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    return st.display !== 'none' && st.visibility !== 'hidden' && el.offsetParent !== null;
+                };
+                const modais = document.querySelectorAll(
+                    '.modal.in, .modal.show, .modal[style*="display: block"], [role="dialog"], .ui-dialog'
+                );
+                for (const m of modais) {
+                    if (!visivel(m)) continue;
+                    const txt = (m.innerText || '').trim();
+                    const low = txt.toLowerCase();
+                    if (trechos.some(t => low.includes(t)) || (low.includes('oops') && low.includes('ticket'))) {
+                        return { texto: txt, html: (m.outerHTML || '').slice(0, 600), origem: 'modal' };
+                    }
+                }
+                const bodyTxt = document.body ? (document.body.innerText || '').trim() : '';
+                const bodyLow = bodyTxt.toLowerCase();
+                if (trechos.some(t => bodyLow.includes(t))) {
+                    return { texto: bodyTxt.slice(0, 500), html: '', origem: 'body' };
+                }
+                return null;
+            }
+            """,
+            list(TRECHOS_MODAL_ERRO_PORTAL),
+        )
+    except Exception:
+        return ""
+
+    if not isinstance(resultado, dict):
+        return ""
+
+    texto = " ".join(str(resultado.get("texto") or "").split())
+    if not texto:
+        return ""
+
+    html_trecho = str(resultado.get("html") or "").strip()
+    origem = str(resultado.get("origem") or "portal")
+    logger.warning(
+        f"[PORTAL] Erro interno/modal detectado ({origem}): {texto[:240]}"
+        + (f" | HTML: {html_trecho[:240]}" if html_trecho else "")
+    )
+    return texto
+
+
+def verificar_modal_erro_portal(page: Page) -> None:
+    """Levanta `PortalInstabilidadeError` caso um modal/mensagem de ticket esteja visível."""
+    texto = detectar_modal_erro_portal(page)
+    if texto:
+        raise PortalInstabilidadeError(
+            f"Portal eSocial exibiu erro interno/ticket: {texto[:240]}"
+        )
+
+
+def recuperar_pagina_portal(page: Page, timeout_ms: int = 20000) -> None:
+    """
+    Fecha eventual modal de erro ('Ops!' / botão 'Fechar') e garante que a aba saia
+    da URL de erro (`/Erro/Detalhe/...`) retornando para a Home, ou recarrega a página atual.
+    """
+    if page is None or page.is_closed():
+        return
+
+    seletores_fechar = (
+        '[role="dialog"] button:has-text("Fechar"):visible',
+        '.ui-dialog button:has-text("Fechar"):visible',
+        'button:has-text("Fechar"):visible',
+        '.ui-dialog-titlebar-close:visible',
+        '.modal.in button.close:visible',
+        '.modal.show button.close:visible',
+    )
+    fechou_modal = False
+    for sel in seletores_fechar:
+        try:
+            btn = page.locator(sel).first
+            if btn.count() > 0 and btn.is_visible():
+                logger.info(f"[PORTAL] Clicando em fechar modal ({sel})...")
+                btn.click(no_wait_after=True, timeout=3000)
+                fechou_modal = True
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=3000)
+                except Exception:
+                    pass
+                break
+        except Exception:
+            continue
+
+    if not fechou_modal:
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+
+    url_atual = ""
+    try:
+        url_atual = page.url or ""
+    except Exception:
+        pass
+
+    if "/erro/detalhe" in url_atual.lower() or detectar_modal_erro_portal(page):
+        url_home = urljoin(url_atual or "https://www.esocial.gov.br/", "/portal/Home/Inicial")
+        logger.info(f"[PORTAL] Saindo da tela de erro para Home ({url_home})...")
+        try:
+            page.goto(url_home, wait_until="domcontentloaded", timeout=timeout_ms)
+            return
+        except Exception as exc:
+            logger.debug(f"[PORTAL] Falha ao navegar para Home durante recuperação: {exc}")
+
+    try:
+        page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
+    except Exception as exc:
+        logger.debug(f"[PORTAL] Falha ao recarregar página durante recuperação: {exc}")
 
 
 def coletar_erro_visivel(page: Page, seletores: tuple[str, ...]) -> str:
@@ -200,52 +339,89 @@ def sair_portal_esocial(
     page: Page,
     timeout_ms: int = 10000,
     status_cb: Callable[[str], None] | None = None,
+    max_tentativas: int = 3,
 ) -> bool:
     """
     Retorna para a tela inicial Home do portal eSocial, executa o logout clicando
-    em 'SAIR' (#sairAplicacao) e confirma no modal 'Deseja realmente sair?' (botão 'Sair').
+    em 'SAIR' (#sairAplicacao) e confirma no modal 'Deseja realmente sair?' (botão 'Sair'),
+    com retentativas e recuperação de página em caso de modal de erro ou lentidão.
     """
     def _log(msg: str, nivel: str = "info") -> None:
         getattr(logger, nivel)(msg)
 
-    try:
-        if page.is_closed():
-            _log("[SESSAO] Aba do portal já estava fechada ao tentar executar logout.", "warning")
+    def _sessao_ja_encerrada() -> bool:
+        try:
+            txt = page.evaluate("() => document.body ? document.body.innerText : ''")
+            return isinstance(txt, str) and "sessão no sistema foi encerrada" in txt.lower()
+        except Exception:
             return False
 
-        url_atual = page.url or ""
-        if "esocial.gov.br" in url_atual.lower() and "/portal/home/inicial" not in url_atual.lower():
-            url_home = urljoin(url_atual, "/portal/Home/Inicial")
-            _log(f"[SESSAO] Retornando para a tela inicial Home ({url_home}) antes de sair...")
-            page.goto(url_home, wait_until="domcontentloaded", timeout=timeout_ms)
-
-        btn_sair = page.locator(f"{SEL_LINK_SAIR}:visible").first
-        btn_sair.wait_for(state="visible", timeout=timeout_ms)
-
-        _log("[SESSAO] Clicando em 'SAIR' (#sairAplicacao)...")
-        btn_sair.click()
-
-        dialog = page.get_by_role("dialog", name="Deseja realmente sair?").first
-        dialog.wait_for(state="visible", timeout=timeout_ms)
-
-        _log("[SESSAO] Confirmando modal 'Deseja realmente sair?' (botão 'Sair')...")
-        dialog.get_by_role("button", name="Sair").first.click()
-
+    for tentativa in range(1, max(1, max_tentativas) + 1):
         try:
-            page.wait_for_function(
-                "() => document.body && document.body.innerText.toLowerCase().includes('sessão no sistema foi encerrada')",
+            if page.is_closed():
+                _log("[SESSAO] Aba do portal já estava fechada ao tentar executar logout.", "warning")
+                return False
+
+            if _sessao_ja_encerrada():
+                logger.info("[SESSAO] Sessão já encerrada no portal.")
+                return True
+
+            if detectar_modal_erro_portal(page):
+                _log("[SESSAO] Modal de erro detectado antes do logout. Recarregando página...", "warning")
+                recuperar_pagina_portal(page, timeout_ms=timeout_ms)
+
+            url_atual = page.url or ""
+            if "esocial.gov.br" in url_atual.lower() and "/portal/home/inicial" not in url_atual.lower():
+                url_home = urljoin(url_atual, "/portal/Home/Inicial")
+                _log(f"[SESSAO] Retornando para a tela inicial Home ({url_home}) antes de sair...")
+                page.goto(url_home, wait_until="domcontentloaded", timeout=timeout_ms)
+                verificar_modal_erro_portal(page)
+
+            btn_sair = page.locator(f"{SEL_LINK_SAIR}:visible").first
+            btn_sair.wait_for(state="visible", timeout=timeout_ms)
+
+            _log("[SESSAO] Clicando em 'SAIR' (#sairAplicacao)...")
+            btn_sair.click()
+
+            dialog = page.get_by_role("dialog", name="Deseja realmente sair?").first
+            dialog.wait_for(state="visible", timeout=timeout_ms)
+
+            _log("[SESSAO] Confirmando modal 'Deseja realmente sair?' (botão 'Sair')...")
+            dialog.get_by_role("button", name="Sair").first.click(
+                no_wait_after=True,
                 timeout=timeout_ms,
             )
-        except PlaywrightTimeoutError:
-            page.wait_for_load_state("domcontentloaded", timeout=5000)
 
-        try:
-            page.goto("about:blank", wait_until="domcontentloaded", timeout=5000)
-        except Exception:
-            pass
+            try:
+                page.wait_for_function(
+                    "() => document.body && document.body.innerText.toLowerCase().includes('sessão no sistema foi encerrada')",
+                    timeout=timeout_ms,
+                )
+            except PlaywrightTimeoutError:
+                try:
+                    page.wait_for_load_state("domcontentloaded", timeout=5000)
+                except PlaywrightTimeoutError:
+                    pass
 
-        logger.info("[SESSAO] Sessão encerrada com sucesso no portal.")
-        return True
-    except Exception as exc:
-        _log(f"[SESSAO] Não foi possível concluir o logout via botão SAIR: {exc}", "warning")
-        return False
+            verificar_modal_erro_portal(page)
+
+            try:
+                page.goto("about:blank", wait_until="domcontentloaded", timeout=5000)
+            except Exception:
+                pass
+
+            logger.info("[SESSAO] Sessão encerrada com sucesso no portal.")
+            return True
+        except Exception as exc:
+            _log(
+                f"[SESSAO] Tentativa {tentativa}/{max_tentativas} de logout via botão SAIR falhou: {exc}",
+                "warning",
+            )
+            if tentativa < max_tentativas and not page.is_closed():
+                recuperar_pagina_portal(page, timeout_ms=timeout_ms)
+                try:
+                    page.wait_for_timeout(1500)
+                except Exception:
+                    pass
+
+    return False

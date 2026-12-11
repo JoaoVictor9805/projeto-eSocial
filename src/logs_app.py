@@ -65,8 +65,21 @@ def traduzir_erro_usuario(exc: BaseException | str, contexto: str = "") -> str:
     lower = texto.lower()
     nome_exc = type(exc).__name__.lower() if isinstance(exc, BaseException) else ""
 
-    if "govbrindisponivel" in nome_exc or any(
-        termo in lower for termo in ("indispon", "502", "503", "bad gateway", "service unavailable")
+    if (
+        "govbrindisponivel" in nome_exc
+        or "portalinstabilidade" in nome_exc
+        or any(
+            termo in lower
+            for termo in (
+                "indispon",
+                "502",
+                "503",
+                "bad gateway",
+                "service unavailable",
+                "ticket",
+                "não foi possível concluir",
+            )
+        )
     ):
         return "O portal gov.br/eSocial está temporariamente instável ou indisponível."
 
@@ -78,6 +91,13 @@ def traduzir_erro_usuario(exc: BaseException | str, contexto: str = "") -> str:
 
     if "certificado" in lower or "autentic" in lower or "login" in lower:
         return "Não foi possível concluir a autenticação com o certificado digital."
+
+    if (
+        "pedidoexistentenaolocalizado" in nome_exc
+        or "solicitação não encontrada" in lower
+        or "não foi localizado na tela de consulta" in lower
+    ):
+        return "Solicitação não encontrada na tela de Consulta do eSocial."
 
     if "data limite" in lower or "data inválida" in lower or "datalimiteportal" in nome_exc:
         return "O período informado excede a data limite permitida pelo portal eSocial."

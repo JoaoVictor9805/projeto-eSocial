@@ -7,12 +7,19 @@ from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError
 
 from src.download_eventos import (
     _JS_LER_LINHAS_VISIVEIS,
+    _JS_LER_TODAS_LINHAS_DATATABLES,
     _avancar_proxima_pagina,
     _linha_corresponde_item,
     abrir_pagina_consulta,
     executar_consulta_todas_solicitacoes,
 )
-from src.perfil_esocial import abrir_submenu_download, coletar_erro_visivel
+from src.perfil_esocial import (
+    PortalInstabilidadeError,
+    TRECHOS_MODAL_ERRO_PORTAL,
+    abrir_submenu_download,
+    coletar_erro_visivel,
+    verificar_modal_erro_portal,
+)
 
 logger = logging.getLogger("RoboESocial")
 
@@ -20,6 +27,7 @@ MINUTOS_PERMITIDOS = ("00", "10", "20", "30", "40", "50")
 
 # Seletores específicos da tela de Solicitação de Eventos
 SEL_SUBMENU_SOLICITACAO = 'a[href="/portal/download/Pedido/Solicitacao"]'
+URL_SOLICITACAO_REGEX = re.compile(r".*/portal/download/pedido/solicitacao.*", re.IGNORECASE)
 SEL_BTN_NOVA_SOLICITACAO = "a.btn-cadastro-tabela"
 SEL_TIPO_PEDIDO = "#TipoPedido"
 VALOR_TODOS_EVENTOS_PERIODO = "1"
@@ -43,6 +51,10 @@ class DataLimitePortalError(RuntimeError):
     def __init__(self, data_limite: str, mensagem: str):
         super().__init__(mensagem)
         self.data_limite = data_limite
+
+
+class PedidoExistenteNaoLocalizadoError(RuntimeError):
+    """Levantada quando o portal informa pedido já existente, mas ele não é encontrado na Consulta."""
 
 
 def _extrair_data_limite_texto(texto: str) -> date | None:
@@ -101,7 +113,7 @@ def abrir_pagina_solicitacao(page: Page, timeout_ms: int = 20000) -> None:
     abrir_submenu_download(
         page=page,
         seletor_submenu=SEL_SUBMENU_SOLICITACAO,
-        url_glob_esperada="**/download/Pedido/Solicitacao**",
+        url_glob_esperada=URL_SOLICITACAO_REGEX,
         timeout_ms=timeout_ms,
     )
 
@@ -120,14 +132,19 @@ def abrir_nova_solicitacao_da_consulta(page: Page, timeout_ms: int = 20000) -> N
         btn_nova.click()
         try:
             page.wait_for_url(
-                "**/download/Pedido/Solicitacao**",
+                URL_SOLICITACAO_REGEX,
                 wait_until="domcontentloaded",
-                timeout=timeout_ms,
+                timeout=min(timeout_ms, 5000),
             )
         except PlaywrightTimeoutError:
             if "/download/pedido/solicitacao" not in (page.url or "").lower():
+                verificar_modal_erro_portal(page)
                 raise
-        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+        try:
+            page.wait_for_load_state("domcontentloaded", timeout=min(timeout_ms, 5000))
+        except PlaywrightTimeoutError:
+            pass
+        verificar_modal_erro_portal(page)
         page.locator(SEL_TIPO_PEDIDO).wait_for(state="visible", timeout=timeout_ms)
         return
 
@@ -169,8 +186,26 @@ def _localizar_pedido_existente_consulta(
     candidatos_novos: list[dict[str, str]] = []
     candidatos_todos: list[dict[str, str]] = []
 
-    while True:
-        linhas = page.evaluate(_JS_LER_LINHAS_VISIVEIS) or []
+    paginas_percorridas = 0
+    total_linhas_lidas = 0
+    usando_datatables_completo = False
+    max_paginas = 50
+
+    while paginas_percorridas < max_paginas:
+        paginas_percorridas += 1
+        if paginas_percorridas == 1:
+            bruto = page.evaluate(_JS_LER_TODAS_LINHAS_DATATABLES)
+            if isinstance(bruto, dict) and bruto.get("origem") == "datatables":
+                linhas = bruto.get("linhas") or []
+                usando_datatables_completo = True
+            elif isinstance(bruto, list):
+                linhas = bruto
+            else:
+                linhas = page.evaluate(_JS_LER_LINHAS_VISIVEIS) or []
+        else:
+            linhas = page.evaluate(_JS_LER_LINHAS_VISIVEIS) or []
+
+        total_linhas_lidas += len(linhas)
         for row in linhas:
             tipo = str(row.get("tipo") or "").lower()
             if tipo and not any(t in tipo for t in ("todos os eventos", "período", "periodo")):
@@ -188,11 +223,15 @@ def _localizar_pedido_existente_consulta(
             if num not in conhecidos:
                 candidatos_novos.append(registro)
 
-        if not _avancar_proxima_pagina(page):
+        if usando_datatables_completo or not _avancar_proxima_pagina(page):
             break
 
     lista_alvo = candidatos_novos or candidatos_todos
     if not lista_alvo:
+        logger.warning(
+            f"[SOLICITACAO] Pedido existente ({dt_ini} a {dt_fim}) não encontrado na Consulta "
+            f"após inspecionar {total_linhas_lidas} linha(s) em {paginas_percorridas} página(s)."
+        )
         return None
 
     lista_alvo.sort(key=lambda r: _chave_numerica_pedido(r["numero_solicitacao"]), reverse=True)
@@ -340,26 +379,50 @@ def solicitar_todos_eventos_periodo(
             "data_limite": data_limite_str,
         }
 
+    timeout_envio_ms = max(timeout_ms, 45000)
     btn_salvar = page.locator(SEL_BTN_SALVAR)
     btn_salvar.wait_for(state="visible", timeout=timeout_ms)
-    btn_salvar.click()
+    btn_salvar.click(no_wait_after=True, timeout=timeout_ms)
 
-    # Aguarda o redirecionamento para Consulta ou a exibição imediata de erro de validação na tela
+    # Aguarda redirecionamento para Consulta, erro de validação ou modal/página de erro interno
+    timed_out_envio = False
     try:
         page.wait_for_function(
             """
-            () => {
+            (trechosErro) => {
                 if (window.location.href.toLowerCase().includes('/download/pedido/consulta')) return true;
                 const erros = document.querySelectorAll('.validation-summary-errors, .alert-danger, .field-validation-error');
-                return Array.from(erros).some(el => el.offsetParent !== null && el.innerText.trim().length > 0);
+                if (Array.from(erros).some(el => el.offsetParent !== null && el.innerText.trim().length > 0)) {
+                    return true;
+                }
+                const modais = document.querySelectorAll(
+                    '.modal.in, .modal.show, .modal[style*="display: block"], [role="dialog"], .ui-dialog'
+                );
+                for (const m of modais) {
+                    const st = window.getComputedStyle(m);
+                    if (st.display !== 'none' && st.visibility !== 'hidden' && m.offsetParent !== null) {
+                        const txt = (m.innerText || '').toLowerCase();
+                        if (trechosErro.some(t => txt.includes(t)) || (txt.includes('oops') && txt.includes('ticket'))) {
+                            return true;
+                        }
+                    }
+                }
+                const bodyTxt = document.body ? (document.body.innerText || '').toLowerCase() : '';
+                return trechosErro.some(t => bodyTxt.includes(t));
             }
             """,
-            timeout=timeout_ms,
+            arg=list(TRECHOS_MODAL_ERRO_PORTAL),
+            timeout=timeout_envio_ms,
         )
+    except PlaywrightTimeoutError:
+        timed_out_envio = True
+
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
     except PlaywrightTimeoutError:
         pass
 
-    page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+    verificar_modal_erro_portal(page)
 
     erro_form = coletar_erro_visivel(
         page,
@@ -381,9 +444,9 @@ def solicitar_todos_eventos_periodo(
                 timeout_ms=timeout_ms,
             )
             if existente is None:
-                raise RuntimeError(
-                    f"Portal informou que já existe um pedido do mesmo tipo ({dt_ini} a {dt_fim}), "
-                    "mas ele não foi localizado na tela de Consulta."
+                raise PedidoExistenteNaoLocalizadoError(
+                    f"Solicitação não encontrada na tela de Consulta para o período {dt_ini} a {dt_fim} "
+                    "(portal informou que já existe um pedido do mesmo tipo)."
                 )
             return {
                 "salvo": True,
@@ -410,6 +473,10 @@ def solicitar_todos_eventos_periodo(
         or "solicitação enviada com sucesso" in texto_pos_envio.lower()
     )
     if not sucesso_detectado:
+        if timed_out_envio:
+            raise PortalInstabilidadeError(
+                f"Tempo limite ({timeout_envio_ms}ms) excedido ao aguardar resposta após salvar solicitação."
+            )
         raise RuntimeError(f"Não foi possível confirmar o envio da solicitação. URL atual: {page.url}")
 
     msg_sucesso = (

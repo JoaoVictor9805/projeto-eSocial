@@ -387,7 +387,7 @@ class RepositorioESocial:
         return [dict(r) for r in rows]
 
     def contar_pedidos_hoje_por_cnpj(self, cnpjs: list[str] | None = None) -> dict[str, int]:
-        """Conta pedidos novos registrados hoje por CNPJ (exclui cancelados, datas inválidas, erros e já existentes)."""
+        """Conta pedidos novos registrados hoje por CNPJ (exclui pendentes, cancelados, datas inválidas, não localizados, erros e já existentes)."""
         hoje = datetime.now().strftime("%Y-%m-%d")
         with self._conectar() as conn:
             rows = conn.execute(
@@ -396,7 +396,7 @@ class RepositorioESocial:
                 FROM lote_itens i
                 JOIN lotes l ON l.id = i.lote_id
                 WHERE substr(l.criado_em, 1, 10) = ?
-                  AND i.status NOT IN ('Cancelado', 'Data inválida')
+                  AND i.status NOT IN ('Pendente', 'Cancelado', 'Data inválida', 'Não localizado')
                   AND i.status NOT LIKE 'Erro%'
                   AND COALESCE(i.pedido_existente, 0) = 0
                   AND LOWER(COALESCE(i.detalhe_status, '')) NOT LIKE '%já existente%'
