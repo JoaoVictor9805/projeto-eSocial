@@ -1,6 +1,8 @@
 import calendar
 import logging
+import os
 import re
+import subprocess
 import sys
 import threading
 from datetime import date, datetime, timedelta
@@ -1402,8 +1404,16 @@ class AppESocial(ctk.CTk):
         self.ent_pasta.insert(0, str(PASTA_DOWNLOADS_PADRAO))
         self.ent_pasta.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
+        ctk.CTkButton(
+            linha_dest,
+            text="Abrir Pasta",
+            width=120,
+            fg_color="#495057",
+            command=self._abrir_pasta_downloads,
+        ).pack(side="right")
+
         ctk.CTkButton(linha_dest, text="Escolher Pasta", width=130, command=self._escolher_pasta).pack(
-            side="right"
+            side="right", padx=(0, 8)
         )
 
         # Card de status/progresso à esquerda + botão Atualizar Lista à direita (padrão da aba Solicitação)
@@ -1547,6 +1557,33 @@ class AppESocial(ctk.CTk):
         if escolhida:
             self.ent_pasta.delete(0, "end")
             self.ent_pasta.insert(0, escolhida)
+
+    def _abrir_pasta_downloads(self) -> None:
+        pasta_texto = self.ent_pasta.get().strip()
+        if not pasta_texto:
+            self._exibir_feedback(
+                "dl", "Pasta inválida: informe a pasta de destino dos downloads.", "erro"
+            )
+            return
+
+        caminho = Path(pasta_texto)
+        if not caminho.exists() or not caminho.is_dir():
+            self._exibir_feedback(
+                "dl", f"A pasta selecionada não existe: {caminho}", "erro"
+            )
+            return
+
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(str(caminho))
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(caminho)])
+            else:
+                subprocess.Popen(["xdg-open", str(caminho)])
+        except OSError as exc:
+            self._exibir_feedback(
+                "dl", f"Não foi possível abrir a pasta: {exc}", "erro"
+            )
 
     def _obter_ou_criar_card_lote(self, idx: int) -> dict[str, Any]:
         if idx < len(self._pool_cards_lotes):
