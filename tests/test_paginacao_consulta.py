@@ -3,7 +3,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.download_eventos import _avancar_proxima_pagina, consultar_e_baixar_itens_lote
+from src.download_eventos import (
+    MAX_PAGINAS_CONSULTA,
+    _avancar_proxima_pagina,
+    consultar_e_baixar_itens_lote,
+)
+from src.login_govbr import DELAY_SLOW_MO_MS
 from src.perfil_esocial import PortalInstabilidadeError
 
 
@@ -220,3 +225,29 @@ class TestPaginacaoConsulta(unittest.TestCase):
         mock_baixar.assert_called_once()
         self.assertEqual(len(resultados), 1)
         self.assertTrue(resultados[0].get("baixado_agora"))
+
+    def test_consultar_e_baixar_respeita_limite_10_paginas_e_slow_mo_80(self) -> None:
+        self.assertEqual(MAX_PAGINAS_CONSULTA, 10)
+        self.assertEqual(DELAY_SLOW_MO_MS, 80)
+
+        page = _FakePagePaginacao(next_visible=True)
+        paginas_vistas: list[str] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            itens = [
+                {"id": 99, "numero_solicitacao": "9999", "data_inicio": "01/12/2026", "data_fim": "31/12/2026"},
+            ]
+            with (
+                patch("src.download_eventos.verificar_modal_erro_portal"),
+                patch("src.download_eventos._avancar_proxima_pagina", return_value=True) as mock_avancar,
+            ):
+                resultados = consultar_e_baixar_itens_lote(
+                    page,
+                    itens,
+                    tmp,
+                    progresso_pagina_cb=lambda pag, _linhas, _pend: paginas_vistas.append(pag),
+                )
+
+        self.assertEqual(len(paginas_vistas), 10)
+        self.assertEqual(mock_avancar.call_count, 9)
+        self.assertEqual(len(resultados), 1)
+        self.assertEqual(resultados[0]["status"], "Não localizado")

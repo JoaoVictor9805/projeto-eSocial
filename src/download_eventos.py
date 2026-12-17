@@ -1,5 +1,6 @@
 import logging
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,6 +30,7 @@ SEL_BOTAO_PROXIMA_PAGINA = "#DataTables_Table_0_next"
 SITUACAO_DISPONIVEL = "Disponível para Baixar"
 SITUACAO_NENHUM_EVENTO = "Nenhum evento encontrado"
 MAX_TENTATIVAS_DOWNLOAD = 3
+MAX_PAGINAS_CONSULTA = 10
 
 # Lê todas as linhas cadastradas no DataTables (inclusive páginas não visíveis) quando a API jQuery está ativa.
 _JS_LER_TODAS_LINHAS_DATATABLES = """
@@ -489,7 +491,25 @@ def _linha_corresponde_item(linha_tabela: dict[str, str], item_lote: dict[str, A
     h_ini = str(item_lote.get("hora_inicio") or "").strip()
     h_fim = str(item_lote.get("hora_fim") or "").strip()
     if h_ini and h_fim and re.search(r"\d{2}:\d{2}", detalhamento):
-        return h_ini in detalhamento and h_fim in detalhamento
+        if not (h_ini in detalhamento and h_fim in detalhamento):
+            return False
+
+    dt_sol_ini = str(item_lote.get("data_solicitacao") or "").strip()
+    dt_sol_fim = str(item_lote.get("data_solicitacao_fim") or "").strip()
+    if dt_sol_ini or dt_sol_fim:
+        data_hora_portal = str(linha_tabela.get("data_hora") or "")
+        m_dt = re.search(r"(\d{2}/\d{2}/\d{4})", data_hora_portal)
+        if not m_dt:
+            return False
+        try:
+            d_portal = datetime.strptime(m_dt.group(1), "%d/%m/%Y").date()
+            if dt_sol_ini and d_portal < datetime.strptime(dt_sol_ini, "%d/%m/%Y").date():
+                return False
+            if dt_sol_fim and d_portal > datetime.strptime(dt_sol_fim, "%d/%m/%Y").date():
+                return False
+        except ValueError:
+            return False
+
     return True
 
 
@@ -501,6 +521,8 @@ def consultar_e_baixar_itens_lote(
     lote_com_7_dias: bool = False,
     forcar_redownload: bool = False,
     on_item_atualizado: Callable[[dict[str, Any]], None] | None = None,
+    progresso_pagina_cb: Callable[[str, int, int], None] | None = None,
+    max_paginas: int = MAX_PAGINAS_CONSULTA,
 ) -> list[dict[str, Any]]:
     """
     Para um CNPJ já ativo na página de Consulta (após `executar_consulta_todas_solicitacoes`),
@@ -561,6 +583,8 @@ def consultar_e_baixar_itens_lote(
             f"[DOWNLOAD] Página {pagina_atual}: {len(linhas_visiveis)} linha(s) visível(is), "
             f"{len(pendentes)} item(ns) pendente(s)."
         )
+        if progresso_pagina_cb:
+            progresso_pagina_cb(str(pagina_atual), len(linhas_visiveis), len(pendentes))
 
         for row in linhas_visiveis:
             num_row = row["numero"]
@@ -614,6 +638,9 @@ def consultar_e_baixar_itens_lote(
                 if SITUACAO_NENHUM_EVENTO.lower() in sit_lower:
                     status_item = SITUACAO_NENHUM_EVENTO
                     detalhe = "Nenhum evento encontrado no período consultado."
+                elif "finalizado" in sit_lower and not row.get("href_download"):
+                    status_item = "Indisponível"
+                    detalhe = "Prazo de 7 dias expirado no portal (Finalizado)."
                 elif lote_com_7_dias and any(
                     k in sit_lower for k in ("indispon", "expirad", "exclu")
                 ):
@@ -636,7 +663,17 @@ def consultar_e_baixar_itens_lote(
             if not pendentes:
                 break
 
-        if not pendentes or not _avancar_proxima_pagina(page):
+        if not pendentes:
+            break
+
+        if max_paginas > 0 and paginas_percorridas >= max_paginas:
+            logger.info(
+                f"[DOWNLOAD] Limite de {max_paginas} página(s) atingido na Consulta com "
+                f"{len(pendentes)} item(ns) pendente(s)."
+            )
+            break
+
+        if not _avancar_proxima_pagina(page):
             break
 
     if pendentes:

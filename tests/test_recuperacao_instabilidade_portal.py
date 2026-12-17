@@ -202,7 +202,7 @@ class TestRecuperacaoInstabilidadePortal(unittest.TestCase):
             mock_page = MagicMock()
             mock_page.is_closed.return_value = False
 
-            def _simular_download(page, itens_lote, pasta_empresa, lote_com_7_dias, on_item_atualizado):
+            def _simular_download(page, itens_lote, pasta_empresa, lote_com_7_dias, on_item_atualizado, **_kwargs):
                 on_item_atualizado(
                     {
                         "item_id": itens_lote[0]["id"],
@@ -459,7 +459,7 @@ class TestRecuperacaoInstabilidadePortal(unittest.TestCase):
             mock_page.is_closed.return_value = False
             itens_enviados_consulta: list[int] = []
 
-            def _simular_download(page, itens_lote, pasta_empresa, lote_com_7_dias, on_item_atualizado):
+            def _simular_download(page, itens_lote, pasta_empresa, lote_com_7_dias, on_item_atualizado, **_kwargs):
                 itens_enviados_consulta.append(len(itens_lote))
                 for it in itens_lote:
                     on_item_atualizado(
@@ -543,6 +543,7 @@ class TestRecuperacaoInstabilidadePortal(unittest.TestCase):
                 ),
                 patch("src.orquestrador.abrir_pagina_consulta"),
                 patch("src.orquestrador.executar_consulta_todas_solicitacoes", return_value=False),
+                patch("src.orquestrador.EMPRESAS_POR_CICLO_CONSULTA", 3),
             ):
                 executar_consulta_lotes_downloads(
                     lote_ids=[lote_5_emp],

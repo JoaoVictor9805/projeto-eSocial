@@ -100,7 +100,8 @@ def _localizar_executavel_chrome() -> str:
 
 # Delays para acompanhamento visual e estabilidade
 DELAY_ENTRE_ACOES_S = 0.5
-DELAY_SLOW_MO_MS = 500
+DELAY_SLOW_MO_MS = 80
+# DELAY_SLOW_MO_MS = 3000
 
 # Palavras-chave no título da janela do Chrome que indicam que o navegador já
 # redirecionou para dentro do portal (ex.: cookie/sessão ativa)
@@ -1193,6 +1194,101 @@ def selecionar_e_confirmar_certificado(
     return confirmar_popup_certificado(timeout_segundos=10)
 
 
+ESPERA_RESOLUCAO_CAPTCHA_S = 120
+
+
+def _aguardar_resolucao_captcha_manual(
+    timeout_segundos: int = ESPERA_RESOLUCAO_CAPTCHA_S,
+    stop_event: Optional[threading.Event] = None,
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> str:
+    """
+    Aguarda o usuário resolver manualmente o hCaptcha no navegador aberto.
+    Retorna um dos status: 'RESOLVIDO', 'JA_LOGADO', 'EXIGE_2FA', 'CANCELADO' ou 'TIMEOUT'.
+    """
+    if timeout_segundos <= 0:
+        return "TIMEOUT"
+
+    logger.warning(
+        f"[CAPTCHA] Aguardando até {timeout_segundos}s para resolução manual no navegador..."
+    )
+    restante = int(timeout_segundos)
+    while restante > 0:
+        if stop_event and stop_event.is_set():
+            return "CANCELADO"
+
+        if _janela_chrome_ja_no_portal():
+            return "JA_LOGADO"
+
+        if detectar_presenca_2fa_uia():
+            return "EXIGE_2FA"
+
+        if not detectar_presenca_captcha():
+            logger.info("[CAPTCHA] hCaptcha não está mais visível; retomando fluxo de login...")
+            time.sleep(1.5)
+            if stop_event and stop_event.is_set():
+                return "CANCELADO"
+            if _janela_chrome_ja_no_portal():
+                return "JA_LOGADO"
+            return "RESOLVIDO"
+
+        if status_callback and (restante == timeout_segundos or restante % 5 == 0):
+            status_callback(f"hCaptcha detectado! Resolva no navegador ({restante}s)...")
+
+        time.sleep(1)
+        restante -= 1
+
+    return "TIMEOUT"
+
+
+def _retomar_apos_captcha(
+    cert_alvo_resolvido: str,
+    nome_cert_exibicao: str,
+    status_callback: Optional[Callable[[str], None]] = None,
+) -> Optional[ResultadoLoginCertificado]:
+    """
+    Retoma o fluxo de seleção do certificado após resolução manual do hCaptcha.
+    Retorna ResultadoLoginCertificado se o fluxo concluiu/falhou definitivamente,
+    ou None caso o botão de certificado ainda não tenha sido encontrado (falha de portal).
+    """
+    if status_callback:
+        status_callback(f"Captcha resolvido. Retomando login de '{nome_cert_exibicao}'...")
+
+    if localizar_imagem(IMG_CERT, confidence=0.75):
+        res_cert = clicar_botao_certificado_garantido(timeout_segundos=15)
+        if not res_cert:
+            return None
+        if res_cert == "JA_LOGADO":
+            return ResultadoLoginCertificado(
+                sucesso=True,
+                status="SUCESSO",
+                mensagem="Sessão autenticada após resolução do hCaptcha.",
+                certificado_resolvido=cert_alvo_resolvido,
+                ja_estava_logado=True,
+            )
+
+    sucesso_cert = selecionar_e_confirmar_certificado(
+        termo_busca=cert_alvo_resolvido,
+        timeout_segundos=25,
+    )
+    if not sucesso_cert:
+        msg = f"Certificado '{nome_cert_exibicao}' não localizado no popup do Windows."
+        logger.error(f"[CERTIFICADOS] {msg}")
+        fechar_navegador()
+        return ResultadoLoginCertificado(False, "CERTIFICADO_NAO_INSTALADO", msg)
+
+    logger.info(
+        f"[LOGIN] Certificado '{nome_cert_exibicao}' selecionado e confirmado (OK) após captcha!"
+    )
+    return ResultadoLoginCertificado(
+        sucesso=True,
+        status="SUCESSO",
+        mensagem="Certificado selecionado e confirmado com OK após resolução do hCaptcha.",
+        certificado_resolvido=cert_alvo_resolvido,
+        ja_estava_logado=False,
+    )
+
+
 # ==============================================================================
 # ORQUESTRAÇÃO DO FLUXO COMPLETO ATÉ DAR OK NO CERTIFICADO
 # ==============================================================================
@@ -1204,6 +1300,7 @@ def autenticar_com_certificado(
     espera_portal_instavel_s: int = 60,
     stop_event: Optional[threading.Event] = None,
     status_callback: Optional[Callable[[str], None]] = None,
+    espera_captcha_manual_s: int = ESPERA_RESOLUCAO_CAPTCHA_S,
 ) -> ResultadoLoginCertificado:
     """
     Executa toda a sequência do robô até selecionar e dar OK no certificado específico:
@@ -1309,8 +1406,53 @@ def autenticar_com_certificado(
 
             except CaptchaDetectadoException as e_cap:
                 logger.warning(f"[CAPTCHA] {e_cap}")
+                status_espera = _aguardar_resolucao_captcha_manual(
+                    timeout_segundos=espera_captcha_manual_s,
+                    stop_event=stop_event,
+                    status_callback=status_callback,
+                )
+                if status_espera == "CANCELADO":
+                    fechar_navegador()
+                    return ResultadoLoginCertificado(False, "CANCELADO", "Execução cancelada pelo usuário.")
+
+                if status_espera == "EXIGE_2FA":
+                    msg_2fa = "Tela de Verificação em duas etapas (2FA) detectada após hCaptcha."
+                    logger.warning(f"[2FA] {msg_2fa}")
+                    fechar_navegador()
+                    return ResultadoLoginCertificado(False, "EXIGE_2FA", msg_2fa)
+
+                if status_espera == "JA_LOGADO":
+                    logger.info("[LOGIN] Sessão autenticada após resolução manual do hCaptcha.")
+                    return ResultadoLoginCertificado(
+                        sucesso=True,
+                        status="SUCESSO",
+                        mensagem="Sessão autenticada após resolução do hCaptcha.",
+                        certificado_resolvido=cert_alvo_resolvido,
+                        ja_estava_logado=True,
+                    )
+
+                if status_espera == "RESOLVIDO":
+                    try:
+                        res_retomada = _retomar_apos_captcha(
+                            cert_alvo_resolvido=cert_alvo_resolvido,
+                            nome_cert_exibicao=nome_cert_exibicao,
+                            status_callback=status_callback,
+                        )
+                        if res_retomada is not None:
+                            return res_retomada
+                        falha_portal = True
+                        motivo_falha_portal = "Falha ao retomar seleção de certificado após hCaptcha"
+                        break
+                    except VerificacaoDuasEtapasException as e_2fa_pos:
+                        logger.warning(f"[2FA] {e_2fa_pos}")
+                        fechar_navegador()
+                        return ResultadoLoginCertificado(False, "EXIGE_2FA", str(e_2fa_pos))
+                    except CaptchaDetectadoException as e_cap_pos:
+                        logger.warning(f"[CAPTCHA] Novo hCaptcha detectado ao retomar login: {e_cap_pos}")
+
                 logger.warning(
-                    f"[CAPTCHA] Fechando o navegador e tentando novamente "
+                    f"[CAPTCHA] Tempo limite de {espera_captcha_manual_s}s esgotado sem resolução. "
+                    f"Fechando o navegador e tentando novamente "
                     f"(tentativa {tentativa_captcha}/{max_tentativas_captcha})..."
                 )
                 fechar_navegador()
