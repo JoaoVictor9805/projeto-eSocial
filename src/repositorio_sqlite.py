@@ -1,5 +1,7 @@
+import os
 import re
 import sqlite3
+import sys
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -7,7 +9,16 @@ from pathlib import Path
 from typing import Any, Iterator
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-DB_PADRAO = ROOT_DIR / "data" / "esocial.db"
+
+
+def _obter_db_padrao() -> Path:
+    if getattr(sys, "frozen", False):
+        base_local = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base_local / "RoboESocial" / "data" / "esocial.db"
+    return ROOT_DIR / "data" / "esocial.db"
+
+
+DB_PADRAO = _obter_db_padrao()
 LIMITE_PEDIDOS_DIA_POR_CNPJ = 100
 DIAS_EXPIRACAO_LOTE = 8
 ESTADOS_FINAIS_ITEM = (
@@ -130,6 +141,8 @@ class RepositorioESocial:
                     detalhe_status TEXT NOT NULL DEFAULT '',
                     arquivo_baixado TEXT NOT NULL DEFAULT '',
                     pedido_existente INTEGER NOT NULL DEFAULT 0,
+                    data_solicitacao TEXT NOT NULL DEFAULT '',
+                    data_solicitacao_fim TEXT NOT NULL DEFAULT '',
                     atualizado_em TEXT NOT NULL,
                     FOREIGN KEY (lote_id) REFERENCES lotes(id) ON DELETE CASCADE
                 );
@@ -145,6 +158,14 @@ class RepositorioESocial:
                 )
                 conn.execute(
                     "UPDATE lote_itens SET pedido_existente = 1 WHERE LOWER(detalhe_status) LIKE '%já existente%'"
+                )
+            if "data_solicitacao" not in colunas:
+                conn.execute(
+                    "ALTER TABLE lote_itens ADD COLUMN data_solicitacao TEXT NOT NULL DEFAULT ''"
+                )
+            if "data_solicitacao_fim" not in colunas:
+                conn.execute(
+                    "ALTER TABLE lote_itens ADD COLUMN data_solicitacao_fim TEXT NOT NULL DEFAULT ''"
                 )
 
     @staticmethod
@@ -239,14 +260,20 @@ class RepositorioESocial:
 
             for item in itens:
                 digitos, formatado = _normalizar_cnpj_basico(item["cnpj"])
+                status_item = str(item.get("status") or "Pendente").strip() or "Pendente"
+                detalhe_item = str(item.get("detalhe_status") or "").strip()
+                pedido_existente = 1 if item.get("pedido_existente") else 0
+                data_solicitacao = str(item.get("data_solicitacao") or "").strip()
+                data_solicitacao_fim = str(item.get("data_solicitacao_fim") or "").strip()
                 conn.execute(
                     """
                     INSERT INTO lote_itens (
                         lote_id, cnpj_digitos, cnpj_formatado, razao_social,
                         data_inicio, hora_inicio, data_fim, hora_fim,
-                        status, atualizado_em
+                        status, detalhe_status, pedido_existente,
+                        data_solicitacao, data_solicitacao_fim, atualizado_em
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pendente', ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         lote_id,
@@ -257,6 +284,11 @@ class RepositorioESocial:
                         item.get("hora_inicio"),
                         item["data_fim"],
                         item.get("hora_fim"),
+                        status_item,
+                        detalhe_item,
+                        pedido_existente,
+                        data_solicitacao,
+                        data_solicitacao_fim,
                         agora,
                     ),
                 )

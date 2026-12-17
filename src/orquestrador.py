@@ -44,8 +44,8 @@ MAX_TENTATIVAS_GOVBR = 5
 ESPERA_RECONEXAO_GOVBR_S = 5
 MAX_TENTATIVAS_INSTABILIDADE_ITEM = 3
 ESPERA_RECUPERACAO_PORTAL_S = 5
-SOLICITACOES_POR_CICLO_NAVEGADOR = 12
-EMPRESAS_POR_CICLO_CONSULTA = 3
+SOLICITACOES_POR_CICLO_NAVEGADOR = 24
+EMPRESAS_POR_CICLO_CONSULTA = 12
 
 CallbackStatus = Callable[[str], None]
 CallbackProgresso = Callable[[int, int, str], None]
@@ -173,7 +173,7 @@ def _conectar_sessao_autenticada(
     if not res_login.sucesso:
         raise RuntimeError(f"Falha no login ({res_login.status}): {res_login.mensagem}")
 
-    playwright_mgr, browser, context, page = conectar_playwright_cdp(slow_mo_ms=80)
+    playwright_mgr, browser, context, page = conectar_playwright_cdp()
     pagina = garantir_pagina_esocial(context, page)
     verificar_govbr_indisponivel(pagina)
     return playwright_mgr, browser, context, pagina
@@ -804,6 +804,23 @@ def executar_consulta_lotes_downloads(
                                     and "já baixado" not in res["detalhe_status"].lower()
                                 ):
                                     baixados_agora += 1
+                                    _notificar(
+                                        status_cb,
+                                        f"[{idx}/{total_grupos}] Baixado pedido #{res.get('numero_solicitacao') or '-'} "
+                                        f"({baixados_agora} arquivo(s) baixado(s)).",
+                                    )
+                                elif res["status"] == "Não localizado":
+                                    _notificar(
+                                        status_cb,
+                                        f"[{idx}/{total_grupos}] Aviso: solicitação de {cnpj_fmt} não localizada na tabela de Consulta.",
+                                    )
+
+                            def _ao_avancar_pagina(pagina: str, _linhas: int, pendentes_restantes: int) -> None:
+                                _notificar(
+                                    status_cb,
+                                    f"[{idx}/{total_grupos}] Consulta pág. {pagina}: "
+                                    f"{pendentes_restantes} item(ns) pendente(s)...",
+                                )
 
                             kwargs_consulta: dict[str, Any] = {}
                             if not apenas_pendentes:
@@ -814,6 +831,7 @@ def executar_consulta_lotes_downloads(
                                 pasta_empresa=pasta_empresa,
                                 lote_com_7_dias=lote_com_7_dias,
                                 on_item_atualizado=_ao_atualizar_item,
+                                progresso_pagina_cb=_ao_avancar_pagina,
                                 **kwargs_consulta,
                             )
                             verificar_govbr_indisponivel(page)

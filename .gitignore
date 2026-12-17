@@ -1,6 +1,12 @@
 __pycache__/
 *.py[cod]
 .venv/
+build/
+dist/
+data/
 inspecoes/
+tools/inspecoes/
 downloads/
 esocial.db
+*.log
+assets/capturasDeTela/debug_*.png
